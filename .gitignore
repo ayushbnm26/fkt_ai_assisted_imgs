@@ -8,6 +8,10 @@ __pycache__/
 venv/
 build/
 dist/
+artifacts/
+logs/
+output/
+state/
 state/*.db-shm
 state/*.db-wal
 state/*.lock
@@ -16,4 +20,4 @@ logs/*.jsonl
 output/*.tmp
 artifacts/debug_images/
 playwright/.auth/
-
+.ipynb_checkpoints/
