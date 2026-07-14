@@ -1,0 +1,32 @@
+# Python 3.14.6 / Windows resolution validated on 2026-07-13.
+# Install the editable package first for its metadata, or install this complete
+# pinned runtime/test toolchain directly with: python -m pip install -r requirements.lock.txt
+anyio==4.14.1
+certifi==2026.6.17
+colorama==0.4.6
+et_xmlfile==2.0.0
+greenlet==3.5.2
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.18
+iniconfig==2.3.0
+librt==0.13.0
+mypy==1.20.2
+mypy_extensions==1.1.0
+numpy==2.5.0
+opencv-python==5.0.0.93
+openpyxl==3.1.5
+packaging==26.2
+pathspec==1.1.1
+Pillow==12.2.0
+playwright==1.60.0
+pluggy==1.6.0
+pyee==13.0.1
+Pygments==2.20.0
+pytesseract==0.3.13
+pytest==8.4.2
+pytest-asyncio==1.4.0
+ruff==0.15.21
+sniffio==1.3.1
+typing_extensions==4.15.0

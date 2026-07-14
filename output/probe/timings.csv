@@ -1,0 +1,2 @@
+FSN,Status,Definitive,Attempts,Elapsed Seconds,Images Discovered,Images Accepted,Images Rejected,Images Downloaded,Images OCR Processed,Cache Hits,Early Stop,Stage attempt_total Seconds,Stage gallery Seconds,Stage identity Seconds,Stage image_decode Seconds,Stage image_download Seconds,Stage ocr Seconds,Stage page_fetch Seconds
+MATEFGWNWFGUHRX2,NO,True,1,6.451240,5,4,1,4,4,0,False,6.448412,0.027239,0.031017,0.089506,1.030962,4.553585,0.686338

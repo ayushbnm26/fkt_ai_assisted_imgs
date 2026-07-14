@@ -1,0 +1,73 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flipkart-ai-assisted"
+version = "0.1.0"
+description = "Conservative, checkpointed Flipkart FSN gallery OCR inspector"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "Proprietary"}
+authors = [{name = "Image Parse Engineering"}]
+dependencies = [
+  "httpx==0.28.1",
+  "numpy==2.5.0",
+  "opencv-python==5.0.0.93",
+  "openpyxl==3.1.5",
+  "Pillow==12.2.0",
+  "playwright==1.60.0",
+  "pytesseract==0.3.13",
+]
+
+[project.optional-dependencies]
+dev = [
+  "mypy==1.20.2",
+  "pytest==8.4.2",
+  "pytest-asyncio==1.4.0",
+  "ruff==0.15.21",
+]
+
+[project.scripts]
+flipkart-ai-assisted = "flipkart_ai_assisted.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-markers"
+testpaths = ["tests"]
+markers = [
+  "asyncio: asynchronous test executed by pytest-asyncio",
+  "integration: multi-component deterministic integration test",
+  "live: tests that access the current Flipkart website",
+  "slow: tests that invoke external OCR or browsers",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = ["calc.ipynb"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+packages = ["flipkart_ai_assisted"]
+exclude = ["tests"]
+follow_imports_for_stubs = true
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = ["numpy", "numpy.*"]
+follow_imports = "skip"
+
+[[tool.mypy.overrides]]
+module = ["pytesseract", "pytesseract.*"]
+ignore_missing_imports = true

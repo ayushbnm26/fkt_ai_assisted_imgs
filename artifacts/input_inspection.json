@@ -1,0 +1,19 @@
+{
+  "data_rows": 1825,
+  "duplicate_values": {},
+  "duplicates": 0,
+  "empty_rows": 0,
+  "headers": [
+    "FSN"
+  ],
+  "invalid_rows": 0,
+  "leading_or_trailing_whitespace_rows": 0,
+  "path": "C:\\Users\\ayush\\Desktop\\image_parse\\flipkart test.xlsx",
+  "selected_sheet": "Sheet1",
+  "sha256": "fcac8fe71725426880c86fb26fa9b8bc1253e64cb20681ed7f3fbfc0f5f40385",
+  "sheet_names_inspected": [
+    "Sheet1"
+  ],
+  "unique_valid_fsns": 1825
+}
+

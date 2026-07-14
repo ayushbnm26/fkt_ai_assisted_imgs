@@ -1,0 +1,22 @@
+Final opt-in live browser test
+==============================
+
+Command:
+$env:RUN_LIVE_FLIPKART_TESTS='1'; python -m pytest -q -m live; Remove-Item Env:RUN_LIVE_FLIPKART_TESTS
+
+Result: 1 passed, 170 deselected in 10.99s.
+Live Flipkart access: succeeded.
+FSN: MATEFGWNWFGUHRX2
+Verified assertions: HTTP 200, exact final product URL, requested FSN in the raw main response, raw initial-state script present, rendered HTML captured.
+Scope: one bounded product page; the 1,825-FSN workload was not run.
+
+Earlier explicit pipeline probe:
+- Run ID: 3bb4bae71b2245198346bf0cce6d19a3
+- FSN: MATEFGWNWFGUHRX2 (workbook row 888; isolated supplementary-probe state)
+- Result: NO, definitive, one attempt
+- Wall time: 6.452224500011653 seconds
+- FSN time: 6.451239800022449 seconds
+- Strategy: embedded_state; browser fallback false
+- Gallery: 5 media discovered, 4 images accepted/downloaded/OCR-processed, 1 explicit YouTube entry rejected
+- Cache hits: 0; early stop: false; error: none
+

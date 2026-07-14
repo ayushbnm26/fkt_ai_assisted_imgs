@@ -1,0 +1,21 @@
+Validated UTC: 2026-07-13T09:20:40.5245502Z
+Platform: Windows-11-10.0.26200-SP0
+OS edition: Microsoft Windows 11 Home Single Language
+Python: 3.14.6
+Application: flipkart-ai-assisted 0.1.0
+Tesseract: 5.5.0.20241111
+Tesseract executable: C:\Program Files\Tesseract-OCR\tesseract.exe
+Playwright: 1.60.0
+Chromium: 148.0.7778.96
+httpx: 0.28.1
+numpy: 2.5.0
+opencv-python: 5.0.0.93
+openpyxl: 3.1.5
+Pillow: 12.2.0
+pytesseract: 0.3.13
+pytest: 8.4.2
+pytest-asyncio: 1.4.0
+ruff: 0.15.21
+mypy: 1.20.2
+pip check: No broken requirements found.
+

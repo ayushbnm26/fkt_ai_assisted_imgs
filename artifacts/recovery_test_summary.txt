@@ -1,0 +1,25 @@
+Deterministic interruption, resume, lock, and publication recovery evidence
+===========================================================================
+
+Command:
+python -m pytest -q tests/test_state_store.py tests/test_pipeline.py tests/test_exporter.py tests/test_cli.py tests/test_run_lock.py -k "stale or interrupt or resume or locked or publish or publishing or committed or recovery or preserves_previous or rerun or retryable_failure"
+
+Result: 18 passed, 27 deselected in 1.72s.
+
+Covered behavior includes:
+- stale IN_PROGRESS reclamation with a new attempt;
+- in-FSN image-state resume;
+- definitive rerun skip without repeating side effects;
+- retryable failure followed by one durable success;
+- resume restoring the stored absolute attempt ceiling;
+- Ctrl+C attempting a partial export while the checkpoint lock is held;
+- second process-lock owner refusal and safe stale-metadata recovery;
+- locked output preserving the previous-good workbook;
+- partial-pair publication failure restoring both previous workbooks;
+- first-pair failure removing newly published orphan members;
+- publishing-journal crash recovery rolling back to the previous output set;
+- committed-journal recovery retaining the new generation;
+- pre-journal orphan cleanup without touching public outputs.
+
+SQLite after the bounded live sample: integrity_check=ok, journal_mode=wal, 0 IN_PROGRESS jobs, 0 open attempt rows.
+

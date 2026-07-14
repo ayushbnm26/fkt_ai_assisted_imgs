@@ -1,0 +1,29 @@
+# Paths are relative to the working directory unless made absolute.
+input_path = "flipkart test.xlsx"
+output_dir = "output"
+state_db_path = "state/checkpoint.db"
+
+sample_size = 12
+sample_seed = 20260713
+page_concurrency = 4
+image_concurrency = 8
+browser_concurrency = 1
+ocr_workers = 2
+
+connect_timeout_seconds = 5.0
+read_timeout_seconds = 15.0
+image_timeout_seconds = 10.0
+decode_timeout_seconds = 5.0
+navigation_timeout_seconds = 15.0
+ocr_timeout_seconds = 5.0
+fsn_deadline_seconds = 45.0
+retry_count = 2
+
+max_image_bytes = 20971520
+max_image_pixels = 40000000
+max_gallery_images = 40
+max_browser_json_bytes = 10485760
+max_browser_json_responses = 32
+debug_retain_images = false
+headless = true
+log_level = "INFO"

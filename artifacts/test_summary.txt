@@ -1,0 +1,23 @@
+Final deterministic quality gate
+================================
+
+Command: python -m ruff format .
+Result: 1 file reformatted, 31 files left unchanged.
+
+Command: python -m ruff check .
+Result: All checks passed.
+
+Command: python -m ruff format --check .
+Result: 32 files already formatted.
+
+Command: python -m mypy src
+Result: Success: no issues found in 18 source files.
+
+Command: python -m pytest -q -m "not live"
+Result: 170 passed, 1 deselected in 6.22s.
+Failures: 0
+Errors: 0
+
+Focused exporter hard-kill/publication suite: 14 passed.
+Focused browser suite: 17 passed, 1 live test deselected.
+

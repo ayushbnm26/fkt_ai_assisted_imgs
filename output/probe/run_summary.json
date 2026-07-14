@@ -1,0 +1,61 @@
+{
+  "command": "probe",
+  "elapsed_seconds": 6.452224500011653,
+  "ended_at_utc": "2026-07-13T08:24:09.830786+00:00",
+  "fsns": [
+    {
+      "attempts": 1,
+      "definitive": true,
+      "elapsed_seconds": 6.451239800022449,
+      "error_code": null,
+      "error_message": null,
+      "fsn": "MATEFGWNWFGUHRX2",
+      "metrics": {
+        "browser_fallback": false,
+        "cache_hits": 0,
+        "early_stop": false,
+        "extraction_strategy": "embedded_state",
+        "images_accepted": 4,
+        "images_discovered": 5,
+        "images_downloaded": 4,
+        "images_ocr_processed": 4,
+        "images_rejected": 1,
+        "rejection_counts": {
+          "explicit youtube gallery media": 1
+        },
+        "stage_seconds": {
+          "attempt_total": 6.448412200028542,
+          "gallery": 0.027238700015004724,
+          "identity": 0.031016600027214736,
+          "image_decode": 0.08950599998934194,
+          "image_download": 1.0309621999622323,
+          "ocr": 4.553585100045893,
+          "page_fetch": 0.6863375000539236
+        }
+      },
+      "skipped_existing": false,
+      "status": "NO"
+    }
+  ],
+  "recovered_stale_fsns": [],
+  "run_id": "3bb4bae71b2245198346bf0cce6d19a3",
+  "sample_seed": null,
+  "selection": [
+    {
+      "fsn": "MATEFGWNWFGUHRX2",
+      "input_row_number": null,
+      "source": "supplementary_probe"
+    }
+  ],
+  "started_at_utc": "2026-07-13T08:24:03.378567+00:00",
+  "status_counts": {
+    "NO": 1
+  },
+  "timing_statistics_seconds": {
+    "average": 6.451239800022449,
+    "maximum": 6.451239800022449,
+    "median": 6.451239800022449,
+    "minimum": 6.451239800022449,
+    "p95": 6.451239800022449
+  }
+}
