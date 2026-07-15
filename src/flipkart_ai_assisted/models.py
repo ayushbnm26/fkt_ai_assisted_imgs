@@ -16,7 +16,7 @@ from typing import Any
 
 
 class JobStatus(StrEnum):
-    """Durable job states; only YES and NO are definitive output values."""
+    """Durable technical states projected onto the three-value business contract."""
 
     PENDING = "PENDING"
     IN_PROGRESS = "IN_PROGRESS"
@@ -32,12 +32,12 @@ class JobStatus(StrEnum):
         return self in {JobStatus.YES, JobStatus.NO}
 
     @property
-    def excel_value(self) -> str | None:
+    def excel_value(self) -> str:
         if self is JobStatus.YES:
             return "Yes"
         if self is JobStatus.NO:
             return "No"
-        return None
+        return "Can't Confirm"
 
 
 class ErrorCode(StrEnum):
@@ -73,6 +73,7 @@ class ErrorCode(StrEnum):
     CHECKPOINT_WRITE_FAILED = "CHECKPOINT_WRITE_FAILED"
     EXCEL_EXPORT_FAILED = "EXCEL_EXPORT_FAILED"
     OUTPUT_VALIDATION_FAILED = "OUTPUT_VALIDATION_FAILED"
+    EVIDENCE_RETENTION_FAILED = "EVIDENCE_RETENTION_FAILED"
     UNEXPECTED_ERROR = "UNEXPECTED_ERROR"
 
 
@@ -172,8 +173,8 @@ class GalleryExtraction:
     active_fsn: str
     strategy: ExtractionStrategy
     accepted: tuple[GalleryMedia, ...]
+    complete: bool
     rejected: tuple[GalleryMedia, ...] = ()
-    complete: bool = True
     ownership_evidence: str = ""
 
 
@@ -215,7 +216,9 @@ class FSNMetrics:
     images_rejected: int = 0
     images_downloaded: int = 0
     images_ocr_processed: int = 0
+    ocr_invocations: int = 0
     cache_hits: int = 0
+    high_resolution_fetches: int = 0
     early_stop: bool = False
     browser_fallback: bool = False
     extraction_strategy: str | None = None
@@ -235,7 +238,9 @@ class FSNMetrics:
             "images_rejected": self.images_rejected,
             "images_downloaded": self.images_downloaded,
             "images_ocr_processed": self.images_ocr_processed,
+            "ocr_invocations": self.ocr_invocations,
             "cache_hits": self.cache_hits,
+            "high_resolution_fetches": self.high_resolution_fetches,
             "early_stop": self.early_stop,
             "browser_fallback": self.browser_fallback,
             "extraction_strategy": self.extraction_strategy,

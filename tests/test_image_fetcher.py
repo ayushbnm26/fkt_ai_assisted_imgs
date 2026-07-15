@@ -112,6 +112,26 @@ async def test_streamed_oversize_is_rejected() -> None:
 
 
 @pytest.mark.asyncio
+async def test_malformed_content_length_is_a_typed_failure() -> None:
+    body = image_bytes("JPEG")
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "image/jpeg", "content-length": "not-a-number"},
+            content=body,
+            request=request,
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    async with ImageFetcher(AppConfig(), client=client, resolver=public_resolver) as fetcher:
+        with pytest.raises(PipelineError) as raised:
+            await fetcher.fetch(media())
+    await client.aclose()
+    assert raised.value.code is ErrorCode.INVALID_IMAGE_CONTENT
+
+
+@pytest.mark.asyncio
 async def test_excessive_pixels_are_rejected_before_full_decode() -> None:
     body = image_bytes("PNG", (200, 200))
 
@@ -154,3 +174,19 @@ def test_url_syntax_rejects_http_credentials_private_and_video() -> None:
     ):
         with pytest.raises(PipelineError):
             validate_image_url(url, suffixes)
+
+
+def test_vetted_flixcart_subdomains_are_allowed_but_lookalikes_are_not() -> None:
+    suffixes = (".flixcart.com",)
+    assert (
+        validate_image_url("https://new-image-cdn.flixcart.com/image/a.webp", suffixes)
+        == "https://new-image-cdn.flixcart.com/image/a.webp"
+    )
+    for url in (
+        "https://evilflixcart.com/image/a.webp",
+        "https://flixcart.com.evil.example/image/a.webp",
+        "https://flixcart.com/image/a.webp",
+    ):
+        with pytest.raises(PipelineError) as raised:
+            validate_image_url(url, suffixes)
+        assert raised.value.code is ErrorCode.INVALID_IMAGE_URL

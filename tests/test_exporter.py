@@ -4,16 +4,20 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 
 import flipkart_ai_assisted.exporter as exporter
 from flipkart_ai_assisted.exporter import (
+    NEWLY_DETECTED_FILENAME,
+    NO_LONGER_DETECTED_FILENAME,
     OFFICIAL_FILENAME,
     PARTIAL_FILENAME,
     RESULT_HEADERS,
     UNRESOLVED_FILENAME,
+    YES_ONLY_FILENAME,
     ExportError,
     OutputValidationError,
+    export_daily_results,
     export_results,
 )
 from flipkart_ai_assisted.models import ErrorCode, InputDataset, InputRow, JobStatus
@@ -75,7 +79,7 @@ def test_official_export_has_exact_contract_and_original_row_order(
     assert all(len(row) == 2 for row in values)
 
 
-def test_unresolved_state_produces_partial_and_separate_report_only(
+def test_unresolved_state_produces_cant_confirm_and_separate_diagnostics(
     tmp_path: Path,
 ) -> None:
     dataset = _dataset(tmp_path)
@@ -87,20 +91,25 @@ def test_unresolved_state_produces_partial_and_separate_report_only(
 
     assert artifacts.definitive is False
     assert artifacts.unresolved_count == 1
-    assert not (output / OFFICIAL_FILENAME).exists()
-    assert artifacts.partial_path == output.resolve() / PARTIAL_FILENAME
+    assert artifacts.official_path == output.resolve() / OFFICIAL_FILENAME
+    assert artifacts.partial_path is None
     assert artifacts.unresolved_path == output.resolve() / UNRESOLVED_FILENAME
-    assert _rows(artifacts.partial_path) == [
+    assert _rows(artifacts.official_path) == [
         RESULT_HEADERS,
         (" first ", "Yes"),
-        ("SECOND", None),
+        ("SECOND", "Can't Confirm"),
+        ("FiRsT", "Yes"),
+    ]
+    assert _rows(artifacts.yes_only_path) == [
+        RESULT_HEADERS,
+        (" first ", "Yes"),
         ("FiRsT", "Yes"),
     ]
     unresolved = _rows(artifacts.unresolved_path, "Unresolved")
     assert unresolved[1][0:5] == ("SECOND", "SECOND", 3, "PENDING", 0)
 
 
-def test_partial_export_retires_a_stale_official_workbook(tmp_path: Path) -> None:
+def test_three_value_export_replaces_a_stale_official_workbook(tmp_path: Path) -> None:
     dataset = _dataset(tmp_path)
     output = tmp_path / "output"
     output.mkdir()
@@ -110,8 +119,10 @@ def test_partial_export_retires_a_stale_official_workbook(tmp_path: Path) -> Non
         store.bind_input(dataset)
         artifacts = export_results(store, output_dir=output)
 
-    assert not stale.exists()
-    assert artifacts.partial_path is not None and artifacts.partial_path.exists()
+    assert stale.exists()
+    assert stale.read_bytes() != b"stale official"
+    assert artifacts.official_path.exists()
+    assert artifacts.yes_only_path.exists()
     assert artifacts.unresolved_path is not None and artifacts.unresolved_path.exists()
     assert not _transaction_artifacts(output)
 
@@ -133,7 +144,7 @@ def test_definitive_export_retires_stale_partial_artifacts(tmp_path: Path) -> No
     assert not (output / UNRESOLVED_FILENAME).exists()
 
 
-def test_locked_stale_official_aborts_partial_projection(
+def test_locked_official_aborts_three_value_projection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dataset = _dataset(tmp_path)
@@ -141,26 +152,27 @@ def test_locked_stale_official_aborts_partial_projection(
     output.mkdir()
     stale = output / OFFICIAL_FILENAME
     stale.write_bytes(b"locked official")
-    real_remove = exporter._remove_output
+    real_replace = exporter.os.replace
 
-    def locked_opposite(path: Path) -> None:
-        if path == stale.resolve():
-            raise ExportError(f"Could not remove stale output {path}: simulated stale Excel lock")
-        real_remove(path)
+    def locked_opposite(source: object, destination: object) -> None:
+        source_path = Path(str(source))
+        if Path(str(destination)) == stale.resolve() and source_path.name.endswith(".tmp.xlsx"):
+            raise PermissionError("simulated stale Excel lock")
+        real_replace(source, destination)
 
-    monkeypatch.setattr(exporter, "_remove_output", locked_opposite)
+    monkeypatch.setattr(exporter.os, "replace", locked_opposite)
     with StateStore(tmp_path / "checkpoint.db") as store:
         store.bind_input(dataset)
         with pytest.raises(ExportError, match="simulated stale Excel lock"):
             export_results(store, output_dir=output)
 
     assert stale.read_bytes() == b"locked official"
-    assert not (output / PARTIAL_FILENAME).exists()
+    assert not (output / YES_ONLY_FILENAME).exists()
     assert not (output / UNRESOLVED_FILENAME).exists()
     assert not _transaction_artifacts(output)
 
 
-def test_second_pair_publish_failure_restores_both_previous_workbooks(
+def test_bundle_publish_failure_restores_all_previous_workbooks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dataset = _dataset(tmp_path)
@@ -168,8 +180,9 @@ def test_second_pair_publish_failure_restores_both_previous_workbooks(
     with StateStore(tmp_path / "checkpoint.db") as store:
         store.bind_input(dataset)
         first = export_results(store, output_dir=output)
-        assert first.partial_path is not None and first.unresolved_path is not None
-        previous_partial = first.partial_path.read_bytes()
+        assert first.unresolved_path is not None
+        previous_official = first.official_path.read_bytes()
+        previous_yes = first.yes_only_path.read_bytes()
         previous_unresolved = first.unresolved_path.read_bytes()
 
         store.complete_job("FIRST", JobStatus.YES)
@@ -184,22 +197,23 @@ def test_second_pair_publish_failure_restores_both_previous_workbooks(
 
         def fail_results_publish(source: object, destination: object) -> None:
             source_path = Path(str(source))
-            if Path(str(destination)) == first.partial_path and source_path.name.endswith(
+            if Path(str(destination)) == first.official_path and source_path.name.endswith(
                 ".tmp.xlsx"
             ):
-                raise PermissionError("simulated partial target lock")
+                raise PermissionError("simulated official target lock")
             real_replace(source, destination)
 
         monkeypatch.setattr(exporter.os, "replace", fail_results_publish)
-        with pytest.raises(ExportError, match="simulated partial target lock"):
+        with pytest.raises(ExportError, match="simulated official target lock"):
             export_results(store, output_dir=output)
 
-    assert first.partial_path.read_bytes() == previous_partial
+    assert first.official_path.read_bytes() == previous_official
+    assert first.yes_only_path.read_bytes() == previous_yes
     assert first.unresolved_path.read_bytes() == previous_unresolved
     assert not _transaction_artifacts(output)
 
 
-def test_pair_publish_failure_without_previous_outputs_removes_new_members(
+def test_bundle_publish_failure_without_previous_outputs_removes_new_members(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dataset = _dataset(tmp_path)
@@ -209,20 +223,22 @@ def test_pair_publish_failure_without_previous_outputs_removes_new_members(
     def fail_results_publish(source: object, destination: object) -> None:
         source_path = Path(str(source))
         destination_path = Path(str(destination))
-        if destination_path == output.resolve() / PARTIAL_FILENAME and source_path.name.endswith(
+        if destination_path == output.resolve() / OFFICIAL_FILENAME and source_path.name.endswith(
             ".tmp.xlsx"
         ):
-            raise PermissionError("simulated partial target lock")
+            raise PermissionError("simulated official target lock")
         real_replace(source, destination)
 
     monkeypatch.setattr(exporter.os, "replace", fail_results_publish)
     with StateStore(tmp_path / "checkpoint.db") as store:
         store.bind_input(dataset)
-        with pytest.raises(ExportError, match="simulated partial target lock"):
+        with pytest.raises(ExportError, match="simulated official target lock"):
             export_results(store, output_dir=output)
 
     assert not (output / OFFICIAL_FILENAME).exists()
-    assert not (output / PARTIAL_FILENAME).exists()
+    assert not (output / YES_ONLY_FILENAME).exists()
+    assert not (output / NEWLY_DETECTED_FILENAME).exists()
+    assert not (output / NO_LONGER_DETECTED_FILENAME).exists()
     assert not (output / UNRESOLVED_FILENAME).exists()
     assert not _transaction_artifacts(output)
 
@@ -236,24 +252,28 @@ def test_interrupted_publishing_restores_previous_outputs_on_recovery(
         store.bind_input(dataset)
         first = export_results(store, output_dir=output)
 
-    assert first.partial_path is not None and first.unresolved_path is not None
-    previous_partial = first.partial_path.read_bytes()
+    assert first.unresolved_path is not None
+    previous_official = first.official_path.read_bytes()
+    previous_yes = first.yes_only_path.read_bytes()
     previous_unresolved = first.unresolved_path.read_bytes()
     exporter._begin_output_transaction(output.resolve())
 
     # Starting publication never hides the previous-good public filenames.
-    assert first.partial_path.read_bytes() == previous_partial
+    assert first.official_path.read_bytes() == previous_official
+    assert first.yes_only_path.read_bytes() == previous_yes
     assert first.unresolved_path.read_bytes() == previous_unresolved
 
-    first.partial_path.write_bytes(b"interrupted replacement")
+    first.official_path.write_bytes(b"interrupted replacement")
+    first.yes_only_path.unlink()
     first.unresolved_path.unlink()
-    (output / OFFICIAL_FILENAME).write_bytes(b"incomplete official")
+    (output / PARTIAL_FILENAME).write_bytes(b"obsolete partial")
 
     exporter._recover_output_transaction(output.resolve())
 
-    assert first.partial_path.read_bytes() == previous_partial
+    assert first.official_path.read_bytes() == previous_official
+    assert first.yes_only_path.read_bytes() == previous_yes
     assert first.unresolved_path.read_bytes() == previous_unresolved
-    assert not (output / OFFICIAL_FILENAME).exists()
+    assert not (output / PARTIAL_FILENAME).exists()
     assert not _transaction_artifacts(output)
 
 
@@ -264,18 +284,18 @@ def test_committed_transaction_keeps_new_outputs_during_recovery(tmp_path: Path)
         store.bind_input(dataset)
         first = export_results(store, output_dir=output)
 
-    assert first.partial_path is not None and first.unresolved_path is not None
+    assert first.unresolved_path is not None
     transaction = exporter._begin_output_transaction(output.resolve())
     new_official = b"committed official"
     (output / OFFICIAL_FILENAME).write_bytes(new_official)
-    first.partial_path.unlink()
+    first.yes_only_path.write_bytes(b"committed yes")
     first.unresolved_path.unlink()
     exporter._write_transaction_journal(transaction, "committed")
 
     exporter._recover_output_transaction(output.resolve())
 
     assert (output / OFFICIAL_FILENAME).read_bytes() == new_official
-    assert not first.partial_path.exists()
+    assert first.yes_only_path.read_bytes() == b"committed yes"
     assert not first.unresolved_path.exists()
     assert not _transaction_artifacts(output)
 
@@ -313,7 +333,7 @@ def test_empty_invalid_input_is_retained_as_unresolved_not_no(tmp_path: Path) ->
         artifacts = export_results(store, output_dir=tmp_path / "output")
 
     assert artifacts.definitive is False
-    assert _rows(artifacts.partial_path) == [RESULT_HEADERS, (None, None)]
+    assert _rows(artifacts.official_path) == [RESULT_HEADERS, (None, "Can't Confirm")]
     unresolved = _rows(artifacts.unresolved_path, "Unresolved")
     assert unresolved[1][3] == "INVALID_INPUT"
     assert unresolved[1][5] == "EMPTY_FSN"
@@ -373,3 +393,164 @@ def test_export_refuses_to_replace_the_bound_source_workbook(tmp_path: Path) -> 
         store.bind_input(dataset)
         with pytest.raises(ExportError, match="immutable source"):
             export_results(store, output_dir=output)
+
+
+def test_results_validator_rejects_formula_cells_even_when_text_matches(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "formula.xlsx"
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "Results"
+    worksheet.append(RESULT_HEADERS)
+    worksheet.append(["=2+2", "No"])
+    workbook.save(path)
+    workbook.close()
+
+    with pytest.raises(OutputValidationError, match="Formula cells are forbidden"):
+        exporter.validate_results_workbook(path, [("=2+2", "No")], definitive=True)
+
+
+def test_daily_export_writes_dated_and_latest_three_value_contract(tmp_path: Path) -> None:
+    dataset = _dataset(tmp_path)
+    root = tmp_path / "output"
+    timestamp = "20260715T120000+0530"
+    with StateStore(tmp_path / "day-one.db") as store:
+        store.bind_input(dataset)
+        store.complete_job("FIRST", JobStatus.YES)
+        artifacts = export_daily_results(
+            store,
+            dataset,
+            output_root=root,
+            run_timestamp=timestamp,
+        )
+
+    assert artifacts.run_directory == root.resolve() / "runs" / timestamp
+    assert artifacts.latest_directory == root.resolve() / "latest"
+    assert artifacts.comparison_available is False
+    for directory in (artifacts.run_directory, artifacts.latest_directory):
+        assert directory is not None
+        assert _rows(directory / OFFICIAL_FILENAME) == [
+            RESULT_HEADERS,
+            (" first ", "Yes"),
+            ("SECOND", "Can't Confirm"),
+            ("FiRsT", "Yes"),
+        ]
+        assert _rows(directory / YES_ONLY_FILENAME) == [
+            RESULT_HEADERS,
+            (" first ", "Yes"),
+            ("FiRsT", "Yes"),
+        ]
+        assert _rows(directory / NEWLY_DETECTED_FILENAME) == [RESULT_HEADERS]
+        assert _rows(directory / NO_LONGER_DETECTED_FILENAME) == [RESULT_HEADERS]
+
+
+def test_daily_manifest_failure_rolls_back_the_whole_dated_generation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dataset = _dataset(tmp_path)
+    root = tmp_path / "output"
+    timestamp = "20260715T120000+0530"
+    run_dir = root.resolve() / "runs" / timestamp
+    with StateStore(tmp_path / "checkpoint.db") as store:
+        store.bind_input(dataset)
+        export_daily_results(store, dataset, output_root=root, run_timestamp=timestamp)
+        previous = {
+            name: (run_dir / name).read_bytes()
+            for name in (*exporter._OUTPUT_FILENAMES, exporter.RUN_MANIFEST_FILENAME)
+            if (run_dir / name).exists()
+        }
+        store.complete_job("FIRST", JobStatus.YES)
+        real_replace = exporter.os.replace
+
+        def reject_manifest(source: object, destination: object) -> None:
+            if Path(str(destination)) == run_dir / exporter.RUN_MANIFEST_FILENAME:
+                raise PermissionError("simulated manifest lock")
+            real_replace(source, destination)
+
+        monkeypatch.setattr(exporter.os, "replace", reject_manifest)
+        with pytest.raises(ExportError, match="simulated manifest lock"):
+            export_daily_results(store, dataset, output_root=root, run_timestamp=timestamp)
+
+    assert {name: (run_dir / name).read_bytes() for name in previous} == previous
+    assert not _transaction_artifacts(run_dir)
+
+
+def test_daily_comparison_uses_previous_successful_snapshot(tmp_path: Path) -> None:
+    dataset = _dataset(tmp_path)
+    root = tmp_path / "output"
+    with StateStore(tmp_path / "day-one.db") as first_store:
+        first_store.bind_input(dataset)
+        first_store.complete_job("FIRST", JobStatus.YES)
+        first_store.complete_job("SECOND", JobStatus.NO)
+        export_daily_results(
+            first_store,
+            dataset,
+            output_root=root,
+            run_timestamp="20260714T120000+0530",
+        )
+
+    with StateStore(tmp_path / "day-two.db") as second_store:
+        second_store.bind_input(dataset)
+        second_store.complete_job("FIRST", JobStatus.NO)
+        second_store.complete_job("SECOND", JobStatus.YES)
+        artifacts = export_daily_results(
+            second_store,
+            dataset,
+            output_root=root,
+            run_timestamp="20260715T120000+0530",
+        )
+
+    assert artifacts.comparison_available is True
+    assert _rows(artifacts.newly_detected_path) == [RESULT_HEADERS, ("SECOND", "Yes")]
+    assert _rows(artifacts.no_longer_detected_path) == [RESULT_HEADERS, (" first ", "No")]
+    latest = root.resolve() / "latest"
+    assert _rows(latest / OFFICIAL_FILENAME) == _rows(artifacts.official_path)
+
+
+def test_retrying_older_daily_run_never_compares_against_a_future_run(tmp_path: Path) -> None:
+    dataset = _dataset(tmp_path)
+    root = tmp_path / "output"
+    with StateStore(tmp_path / "day-14.db") as store:
+        store.bind_input(dataset)
+        store.complete_job("FIRST", JobStatus.YES)
+        store.complete_job("SECOND", JobStatus.NO)
+        export_daily_results(
+            store,
+            dataset,
+            output_root=root,
+            run_timestamp="20260714T120000+0530",
+        )
+    with StateStore(tmp_path / "day-16.db") as store:
+        store.bind_input(dataset)
+        store.complete_job("FIRST", JobStatus.NO)
+        store.complete_job("SECOND", JobStatus.YES)
+        export_daily_results(
+            store,
+            dataset,
+            output_root=root,
+            run_timestamp="20260716T120000+0530",
+        )
+    latest = root.resolve() / "latest"
+    latest_before = {
+        name: (latest / name).read_bytes()
+        for name in (*exporter._OUTPUT_FILENAMES, exporter.RUN_MANIFEST_FILENAME)
+        if (latest / name).exists()
+    }
+    with StateStore(tmp_path / "day-15.db") as store:
+        store.bind_input(dataset)
+        store.complete_job("FIRST", JobStatus.NO)
+        store.complete_job("SECOND", JobStatus.YES)
+        artifacts = export_daily_results(
+            store,
+            dataset,
+            output_root=root,
+            run_timestamp="20260715T120000+0530",
+        )
+
+    assert artifacts.comparison_available is True
+    assert artifacts.latest_directory is None
+    assert _rows(artifacts.newly_detected_path) == [RESULT_HEADERS, ("SECOND", "Yes")]
+    assert _rows(artifacts.no_longer_detected_path) == [RESULT_HEADERS, (" first ", "No")]
+    assert {name: (latest / name).read_bytes() for name in latest_before} == latest_before

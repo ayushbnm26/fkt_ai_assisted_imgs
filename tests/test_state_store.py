@@ -189,3 +189,156 @@ def test_image_progress_is_upserted_for_in_fsn_resume(tmp_path: Path) -> None:
         assert len(rows) == 1
         assert rows[0].image_sha256 == "imagehash"
         assert rows[0].ocr_detected is False
+
+
+def test_requeue_unresolved_is_selected_ordered_and_never_demotes_definitive_jobs(
+    tmp_path: Path,
+) -> None:
+    fsns = (
+        "YESJOB",
+        "NOJOB",
+        "RETRYJOB",
+        "TERMINALJOB",
+        "BLOCKEDJOB",
+        "PARTIALJOB",
+        "PENDINGJOB",
+        "ACTIVEJOB",
+    )
+    with StateStore(tmp_path / "checkpoint.db") as store:
+        store.seed_jobs(fsns)
+        for fsn, result in (("YESJOB", JobStatus.YES), ("NOJOB", JobStatus.NO)):
+            assert store.claim_job(fsn) is not None
+            store.complete_job(fsn, result)
+        failures = (
+            (
+                "RETRYJOB",
+                JobStatus.RETRYABLE_ERROR,
+                ErrorCode.PAGE_TIMEOUT,
+                True,
+            ),
+            (
+                "TERMINALJOB",
+                JobStatus.TERMINAL_ERROR,
+                ErrorCode.INVALID_IMAGE_CONTENT,
+                False,
+            ),
+            (
+                "BLOCKEDJOB",
+                JobStatus.BLOCKED,
+                ErrorCode.GALLERY_NOT_FOUND,
+                False,
+            ),
+            (
+                "PARTIALJOB",
+                JobStatus.PARTIAL,
+                ErrorCode.PARTIAL_GALLERY,
+                True,
+            ),
+        )
+        for fsn, status, code, retryable in failures:
+            assert store.claim_job(fsn) is not None
+            store.fail_job(
+                fsn,
+                status,
+                code,
+                "first-pass failure",
+                retryable=retryable,
+            )
+        assert store.claim_job("ACTIVEJOB") is not None
+
+        queued = store.requeue_unresolved(
+            (
+                "BLOCKEDJOB",
+                "YESJOB",
+                "PENDINGJOB",
+                "TERMINALJOB",
+                "NOJOB",
+                "PARTIALJOB",
+                "RETRYJOB",
+                "ACTIVEJOB",
+                "BLOCKEDJOB",
+            )
+        )
+
+        assert queued == (
+            "BLOCKEDJOB",
+            "PENDINGJOB",
+            "TERMINALJOB",
+            "PARTIALJOB",
+            "RETRYJOB",
+        )
+        for fsn in queued:
+            record = store.get_job(fsn)
+            assert record is not None
+            assert record.status is JobStatus.PENDING
+        assert store.get_job("YESJOB").status is JobStatus.YES  # type: ignore[union-attr]
+        assert store.get_job("NOJOB").status is JobStatus.NO  # type: ignore[union-attr]
+        assert store.get_job("ACTIVEJOB").status is JobStatus.IN_PROGRESS  # type: ignore[union-attr]
+        assert store.get_job("BLOCKEDJOB").attempts == 1  # type: ignore[union-attr]
+
+
+def test_requeue_unresolved_rejects_unknown_fsn_without_partial_transition(
+    tmp_path: Path,
+) -> None:
+    with StateStore(tmp_path / "checkpoint.db") as store:
+        store.seed_jobs(("KNOWN",))
+        assert store.claim_job("KNOWN") is not None
+        store.fail_job(
+            "KNOWN",
+            JobStatus.RETRYABLE_ERROR,
+            ErrorCode.PAGE_TIMEOUT,
+            "retry later",
+            retryable=True,
+        )
+
+        with pytest.raises(KeyError, match="MISSING"):
+            store.requeue_unresolved(("KNOWN", "MISSING"))
+
+        record = store.get_job("KNOWN")
+        assert record is not None
+        assert record.status is JobStatus.RETRYABLE_ERROR
+
+
+def test_import_ocr_cache_copies_exact_byte_entries_without_copying_daily_jobs(
+    tmp_path: Path,
+) -> None:
+    previous = tmp_path / "state" / "runs" / "20260714T090000+0530" / "checkpoint.db"
+    current = tmp_path / "state" / "runs" / "20260715T090000+0530" / "checkpoint.db"
+    image_sha256 = "a" * 64
+    with StateStore(previous) as source:
+        source.seed_jobs(("YESTERDAY",))
+        assert source.claim_job("YESTERDAY") is not None
+        source.complete_job("YESTERDAY", JobStatus.YES, evidence={"day": "old"})
+        source.save_image_state(
+            "YESTERDAY",
+            0,
+            "OCR_COMPLETE",
+            image_sha256=image_sha256,
+            ocr_fingerprint="detector-v2",
+            ocr_detected=True,
+        )
+        source.put_ocr_cache(
+            image_sha256,
+            "detector-v2",
+            True,
+            {"raw_text": "AI assisted", "score": 99.0},
+            elapsed_ms=12.5,
+        )
+
+    with StateStore(current) as destination:
+        destination.seed_jobs(("TODAY-A", "TODAY-B"))
+
+        assert destination.import_ocr_cache(previous) == 1
+        assert destination.import_ocr_cache(previous) == 0
+
+        cached = destination.get_ocr_cache(image_sha256, "detector-v2")
+        assert cached is not None
+        assert cached.detected is True
+        assert cached.evidence["raw_text"] == "AI assisted"
+        assert destination.get_job("YESTERDAY") is None
+        assert destination.list_image_states("YESTERDAY") == ()
+        for fsn in ("TODAY-A", "TODAY-B"):
+            record = destination.get_job(fsn)
+            assert record is not None
+            assert record.status is JobStatus.PENDING
+            assert record.attempts == 0

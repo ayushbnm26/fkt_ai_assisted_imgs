@@ -14,6 +14,7 @@ def select_deterministic_sample(
     size: int,
     seed: int,
     leading_count: int = 4,
+    required_fsns: tuple[str, ...] = (),
 ) -> tuple[SelectionRecord, ...]:
     if size <= 0:
         raise ValueError("Sample size must be positive")
@@ -24,13 +25,23 @@ def select_deterministic_sample(
         if row.normalized_fsn is not None:
             first_rows.setdefault(row.normalized_fsn, row.row_number)
 
+    dataset_fsns = set(dataset.unique_fsns)
+    missing = tuple(dict.fromkeys(fsn for fsn in required_fsns if fsn not in dataset_fsns))
+    if missing:
+        raise ValueError(f"Required sample FSNs are absent from the workbook: {', '.join(missing)}")
+
     leading = min(size, max(0, leading_count))
-    selected = list(dataset.unique_fsns[:leading])
-    remainder = list(dataset.unique_fsns[leading:])
-    random_count = size - leading
+    selected_members = set(dataset.unique_fsns[:leading])
+    selected_members.update(required_fsns)
+    if len(selected_members) > size:
+        raise ValueError(
+            f"Sample size {size} is smaller than the {len(selected_members)} required/leading FSNs"
+        )
+
+    remainder = [fsn for fsn in dataset.unique_fsns if fsn not in selected_members]
+    random_count = size - len(selected_members)
     if random_count:
-        picked = random.Random(seed).sample(remainder, random_count)
-        # The RNG decides membership; input order makes processing/reporting stable.
-        picked.sort(key=dataset.unique_fsns.index)
-        selected.extend(picked)
+        selected_members.update(random.Random(seed).sample(remainder, random_count))
+    # The RNG decides membership; input order makes processing/reporting stable.
+    selected = [fsn for fsn in dataset.unique_fsns if fsn in selected_members]
     return tuple(SelectionRecord(fsn=fsn, input_row_number=first_rows[fsn]) for fsn in selected)

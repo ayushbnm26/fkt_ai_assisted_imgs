@@ -148,7 +148,19 @@ def test_embedded_state_extracts_only_owned_primary_images_and_rejects_youtube()
     assert result.rejected[0].media_type is MediaType.VIDEO
     assert result.rejected[0].rejection_reason == "explicit youtube gallery media"
     assert "youtube.com" in result.rejected[0].normalized_url
-    assert "declared counts and Product JSON-LD corroborated" in result.ownership_evidence
+    assert "declared counts and exact canonical Product JSON-LD" in result.ownership_evidence
+
+
+def test_owned_widget_excludes_any_explicit_non_image_media_type() -> None:
+    state = base_state()
+    entries(state)[4]["value"]["multiMediaItem_0"]["value"]["contentType"] = "HOSTED_VIDEO"
+
+    result = extractor().extract(verified_page(page_html(state=state)))
+
+    assert len(result.accepted) == 4
+    assert len(result.rejected) == 1
+    assert result.rejected[0].media_type is MediaType.VIDEO
+    assert result.rejected[0].rejection_reason == "explicit hosted_video gallery media"
 
 
 def test_review_recommendation_variant_and_other_child_distractors_are_excluded() -> None:
@@ -304,28 +316,64 @@ def test_state_gallery_requires_matching_product_jsonld_corroboration() -> None:
     assert raised.value.code is ErrorCode.GALLERY_AMBIGUOUS
 
 
-def test_disagreeing_active_product_jsonld_records_are_ambiguous() -> None:
+def test_multiple_active_jsonld_subsets_can_nonconflictingly_corroborate_owned_state() -> None:
     records = base_jsonld()
-    conflicting = copy.deepcopy(records[0])
-    conflicting["image"] = conflicting["image"][:-1]
-    records.append(conflicting)
+    subset = copy.deepcopy(records[0])
+    subset["image"] = subset["image"][:-1]
+    records.append(subset)
 
-    with pytest.raises(PipelineError, match="disagreed") as raised:
-        extractor().extract(verified_page(page_html(jsonld=records)))
+    result = extractor().extract(verified_page(page_html(jsonld=records)))
 
-    assert raised.value.code is ErrorCode.GALLERY_AMBIGUOUS
+    assert result.complete
+    assert len(result.accepted) == 4
+    assert "subset corroboration" in result.ownership_evidence
 
 
-def test_state_and_jsonld_image_order_mismatch_is_partial() -> None:
+def test_state_and_jsonld_image_order_mismatch_is_harmless() -> None:
     records = base_jsonld()
     records[0]["image"][1], records[0]["image"][2] = (
         records[0]["image"][2],
         records[0]["image"][1],
     )
 
-    with pytest.raises(PipelineError, match="order/set") as raised:
-        extractor().extract(verified_page(page_html(jsonld=records)))
+    result = extractor().extract(verified_page(page_html(jsonld=records)))
 
+    assert result.complete
+    assert [item.gallery_index for item in result.accepted] == [0, 1, 2, 3]
+    assert "exact canonical" in result.ownership_evidence
+
+
+def test_state_and_jsonld_canonical_sets_ignore_host_dimensions_and_quality() -> None:
+    records = base_jsonld()
+    records[0]["image"] = [
+        url.replace("rukminim1", "rukmini1")
+        .replace("/416/416/", "/128/128/")
+        .replace("?q=70", "?q=99")
+        for url in reversed(records[0]["image"])
+    ]
+
+    result = extractor().extract(verified_page(page_html(jsonld=records)))
+
+    assert result.complete
+    assert len(result.accepted) == 4
+    assert "exact canonical" in result.ownership_evidence
+
+
+def test_jsonld_strict_subset_is_allowed_but_asset_outside_owned_state_is_partial() -> None:
+    subset = base_jsonld()
+    subset[0]["image"] = [subset[0]["image"][0], subset[0]["image"][2]]
+
+    result = extractor().extract(verified_page(page_html(jsonld=subset)))
+
+    assert result.complete
+    assert len(result.accepted) == 4
+    assert "subset corroboration" in result.ownership_evidence
+
+    subset[0]["image"].append(
+        "https://rukmini1.flixcart.com/image/416/416/outside-owned-gallery.jpeg?q=70"
+    )
+    with pytest.raises(PipelineError, match="outside the owned") as raised:
+        extractor().extract(verified_page(page_html(jsonld=subset)))
     assert raised.value.code is ErrorCode.PARTIAL_GALLERY
 
 
@@ -427,11 +475,25 @@ def test_network_payload_with_only_another_child_fsn_is_not_a_gallery() -> None:
 
 def test_rendered_dom_without_independent_count_is_never_definitive() -> None:
     page = verified_page(page_html(state=None))
+    rendered = rendered_fixture_html().replace(' data-image-count="4"', "")
 
     with pytest.raises(PipelineError) as raised:
-        extractor().extract(page, rendered_html=rendered_fixture_html())
+        extractor().extract(page, rendered_html=rendered)
 
-    assert raised.value.code is ErrorCode.GALLERY_NOT_FOUND
+    assert raised.value.code is ErrorCode.PARTIAL_GALLERY
+
+
+def test_rendered_dom_is_complete_only_with_owned_count_and_exact_jsonld_set() -> None:
+    page = verified_page(page_html(state=None))
+
+    result = extractor().extract(page, rendered_html=rendered_fixture_html())
+
+    assert result.complete
+    assert result.strategy is ExtractionStrategy.DOM_PRIMARY_GALLERY
+    assert [item.gallery_index for item in result.accepted] == [0, 1, 2, 3]
+    assert "explicit image count=4" in result.ownership_evidence
+    assert "exact canonical Product JSON-LD set agreement" in result.ownership_evidence
+    assert not any("distractor" in item.normalized_url for item in result.accepted)
 
 
 def test_dom_fallback_requires_exact_active_fsn_boundary() -> None:
@@ -455,17 +517,31 @@ def test_multiple_active_dom_gallery_boundaries_are_ambiguous_and_not_scraped() 
     with pytest.raises(PipelineError) as raised:
         extractor().extract(page, rendered_html=rendered)
 
-    assert raised.value.code is ErrorCode.GALLERY_NOT_FOUND
+    assert raised.value.code is ErrorCode.GALLERY_AMBIGUOUS
 
 
-def test_dom_jsonld_agreement_still_does_not_prove_completeness() -> None:
+def test_dom_count_or_jsonld_set_disagreement_is_partial() -> None:
     page = verified_page(page_html(state=None))
     rendered = rendered_fixture_html().replace("sanitized-main-04.jpeg", "unexpected-main.jpeg")
 
     with pytest.raises(PipelineError) as raised:
         extractor().extract(page, rendered_html=rendered)
 
-    assert raised.value.code is ErrorCode.GALLERY_NOT_FOUND
+    assert raised.value.code is ErrorCode.PARTIAL_GALLERY
+
+    wrong_count = rendered_fixture_html().replace('data-image-count="4"', 'data-image-count="5"')
+    with pytest.raises(PipelineError) as raised:
+        extractor().extract(page, rendered_html=wrong_count)
+    assert raised.value.code is ErrorCode.PARTIAL_GALLERY
+
+
+def test_dom_urls_and_count_without_jsonld_never_claim_completeness() -> None:
+    page = verified_page(page_html(state=None, jsonld=[]))
+
+    with pytest.raises(PipelineError) as raised:
+        extractor().extract(page, rendered_html=rendered_fixture_html())
+
+    assert raised.value.code is ErrorCode.GALLERY_AMBIGUOUS
 
 
 def test_canonical_gallery_url_normalizes_dimensions_quality_and_fragment() -> None:

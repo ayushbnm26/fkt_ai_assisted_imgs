@@ -57,14 +57,68 @@ class RunReport:
     def timing_statistics(self) -> dict[str, float | None]:
         values = sorted(item.elapsed_seconds for item in self.fsns if item.elapsed_seconds >= 0)
         if not values:
-            return {key: None for key in ("minimum", "average", "median", "p95", "maximum")}
-        p95_index = max(0, math.ceil(0.95 * len(values)) - 1)
+            return {
+                key: None
+                for key in ("minimum", "average", "median", "p50", "p90", "p95", "maximum")
+            }
+
+        def percentile(fraction: float) -> float:
+            return values[max(0, math.ceil(fraction * len(values)) - 1)]
+
         return {
             "minimum": min(values),
             "average": statistics.fmean(values),
             "median": statistics.median(values),
-            "p95": values[p95_index],
+            "p50": percentile(0.50),
+            "p90": percentile(0.90),
+            "p95": percentile(0.95),
             "maximum": max(values),
+        }
+
+    @property
+    def operational_statistics(self) -> dict[str, Any]:
+        count = len(self.fsns)
+        definitive = sum(item.definitive for item in self.fsns)
+        accepted = sum(int(item.metrics.get("images_accepted", 0)) for item in self.fsns)
+        detector_calls = sum(int(item.metrics.get("images_ocr_processed", 0)) for item in self.fsns)
+        ocr = sum(
+            int(item.metrics.get("ocr_invocations", item.metrics.get("images_ocr_processed", 0)))
+            for item in self.fsns
+        )
+        cache = sum(int(item.metrics.get("cache_hits", 0)) for item in self.fsns)
+        high_resolution = sum(
+            int(item.metrics.get("high_resolution_fetches", 0)) for item in self.fsns
+        )
+        browser = sum(bool(item.metrics.get("browser_fallback", False)) for item in self.fsns)
+        stage_totals: dict[str, float] = {}
+        for item in self.fsns:
+            for stage, elapsed in item.metrics.get("stage_seconds", {}).items():
+                stage_totals[str(stage)] = stage_totals.get(str(stage), 0.0) + float(elapsed)
+        return {
+            "fsn_count": count,
+            "definitive_count": definitive,
+            "definitive_percentage": 0.0 if not count else round(100 * definitive / count, 3),
+            "images_accepted": accepted,
+            "images_per_fsn": 0.0 if not count else accepted / count,
+            "ocr_invocations": ocr,
+            "detector_calls": detector_calls,
+            "ocr_invocations_per_image": 0.0 if not accepted else ocr / accepted,
+            "browser_fallback_count": browser,
+            "browser_fallback_percentage": 0.0 if not count else round(100 * browser / count, 3),
+            "cache_hits": cache,
+            "cache_hit_percentage": (
+                0.0
+                if not (cache + detector_calls)
+                else round(100 * cache / (cache + detector_calls), 3)
+            ),
+            "high_resolution_fetches": high_resolution,
+            "high_resolution_fetch_percentage": (
+                0.0 if not accepted else round(100 * high_resolution / accepted, 3)
+            ),
+            "projected_1800_fsn_wall_seconds": (
+                None if not count else self.elapsed_seconds * 1800 / count
+            ),
+            "stage_totals_seconds": dict(sorted(stage_totals.items())),
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -78,6 +132,7 @@ class RunReport:
             "selection": [asdict(item) for item in self.selection],
             "status_counts": self.status_counts,
             "timing_statistics_seconds": self.timing_statistics,
+            "operational_statistics": self.operational_statistics,
             "recovered_stale_fsns": list(self.recovered_stale_fsns),
             "fsns": [asdict(item) for item in self.fsns],
         }
@@ -136,8 +191,11 @@ def _write_timings(path: Path, report: RunReport) -> None:
                 "Images Rejected",
                 "Images Downloaded",
                 "Images OCR Processed",
+                "Tesseract Invocations",
+                "High Resolution Fetches",
                 "Cache Hits",
                 "Early Stop",
+                "Browser Fallback",
                 *[f"Stage {name} Seconds" for name in stage_names],
             ]
         )
@@ -156,8 +214,11 @@ def _write_timings(path: Path, report: RunReport) -> None:
                     metrics.get("images_rejected", 0),
                     metrics.get("images_downloaded", 0),
                     metrics.get("images_ocr_processed", 0),
+                    metrics.get("ocr_invocations", metrics.get("images_ocr_processed", 0)),
+                    metrics.get("high_resolution_fetches", 0),
                     metrics.get("cache_hits", 0),
                     metrics.get("early_stop", False),
+                    metrics.get("browser_fallback", False),
                     *[f"{float(stages.get(name, 0.0)):.6f}" for name in stage_names],
                 ]
             )
@@ -177,6 +238,7 @@ def _markdown(report: RunReport) -> str:
         f"- Sample seed: {report.sample_seed if report.sample_seed is not None else 'n/a'}",
         f"- Status counts: `{json.dumps(report.status_counts, sort_keys=True)}`",
         f"- Timing seconds: `{json.dumps(timings, sort_keys=True)}`",
+        f"- Operational metrics: `{json.dumps(report.operational_statistics, sort_keys=True)}`",
         "",
         "## Selected FSNs",
         "",

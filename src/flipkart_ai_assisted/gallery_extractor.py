@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
+from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -28,6 +30,110 @@ from .models import (
 )
 
 _CDN_DIMENSIONS = re.compile(r"/image/(?:\{@width\}|\d+)/(?:\{@height\}|\d+)/", re.I)
+
+
+@dataclass(slots=True)
+class _DOMGalleryCandidate:
+    fsn: str
+    declared_image_count: str
+    urls: list[str]
+    malformed_images: int = 0
+
+
+class _PrimaryGalleryHTMLParser(HTMLParser):
+    """Collect images only inside an explicitly owned primary-gallery boundary."""
+
+    _VOID_TAGS = frozenset(
+        {
+            "area",
+            "base",
+            "br",
+            "col",
+            "embed",
+            "hr",
+            "img",
+            "input",
+            "link",
+            "meta",
+            "param",
+            "source",
+            "track",
+            "wbr",
+        }
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.candidates: list[_DOMGalleryCandidate] = []
+        self._open_candidates: list[_DOMGalleryCandidate] = []
+        self._stack: list[tuple[str, _DOMGalleryCandidate | None]] = []
+        self.malformed = False
+
+    @property
+    def has_unclosed_gallery(self) -> bool:
+        return bool(self._open_candidates)
+
+    @staticmethod
+    def _attrs(attrs: list[tuple[str, str | None]]) -> dict[str, str]:
+        return {key.lower(): value or "" for key, value in attrs}
+
+    @staticmethod
+    def _image_url(attrs: dict[str, str]) -> str | None:
+        for key in ("data-srcset", "srcset"):
+            srcset = attrs.get(key, "")
+            if srcset:
+                candidates = [item.strip().split()[0] for item in srcset.split(",") if item.strip()]
+                if candidates:
+                    return candidates[-1]
+        for key in ("data-src", "src"):
+            if value := attrs.get(key, "").strip():
+                return value
+        return None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        normalized = tag.lower()
+        values = self._attrs(attrs)
+        if normalized == "img":
+            image_url = self._image_url(values)
+            for candidate in self._open_candidates:
+                if image_url is None:
+                    candidate.malformed_images += 1
+                else:
+                    candidate.urls.append(image_url)
+
+        opened: _DOMGalleryCandidate | None = None
+        if values.get("data-primary-gallery", "").lower() == "true":
+            opened = _DOMGalleryCandidate(
+                fsn=values.get("data-fsn", "").strip().upper(),
+                declared_image_count=values.get("data-image-count", "").strip(),
+                urls=[],
+            )
+            self.candidates.append(opened)
+            self._open_candidates.append(opened)
+        if normalized not in self._VOID_TAGS:
+            self._stack.append((normalized, opened))
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        normalized = tag.lower()
+        if normalized not in self._VOID_TAGS:
+            self.handle_endtag(normalized)
+
+    def handle_endtag(self, tag: str) -> None:
+        normalized = tag.lower()
+        if not self._stack:
+            self.malformed = True
+            return
+        opened_tag, candidate = self._stack.pop()
+        if opened_tag != normalized:
+            self.malformed = True
+        if candidate is not None:
+            if not self._open_candidates or self._open_candidates[-1] is not candidate:
+                self.malformed = True
+                if candidate in self._open_candidates:
+                    self._open_candidates.remove(candidate)
+            else:
+                self._open_candidates.pop()
 
 
 def canonical_gallery_url(url: str, size: int) -> str:
@@ -86,6 +192,15 @@ def _asset_identity(url: str) -> str:
 
     path = urlsplit(url).path
     return _CDN_DIMENSIONS.sub("/image/{width}/{height}/", path)
+
+
+def _canonical_record_asset_sets(
+    records: list[tuple[str, dict[str, Any]]],
+) -> tuple[frozenset[str], ...]:
+    return tuple(
+        frozenset(_asset_identity(url) for url in _record_signature(record))
+        for _path, record in records
+    )
 
 
 def _nested(value: Any, *path: str) -> Any:
@@ -149,11 +264,13 @@ def _find_gallery_widgets(state: dict[str, Any], fsn: str) -> list[tuple[str, di
 
 def _is_explicit_video(item_value: dict[str, Any]) -> tuple[bool, str]:
     media_value = _nested(item_value, "multiMediaItem_0", "value")
-    if isinstance(media_value, dict) and str(media_value.get("contentType", "")).upper() in {
-        "YOUTUBE",
-        "VIDEO",
-    }:
-        return True, str(media_value.get("contentType", "")).upper()
+    if isinstance(media_value, dict):
+        content_type = str(media_value.get("contentType", "")).strip().upper()
+        # The owned widget defines ordinary images positively as IMAGE. Any
+        # other explicit media type is excluded; the declared image/video
+        # counts below must still corroborate the resulting partition.
+        if content_type and content_type != "IMAGE":
+            return True, content_type
     youtube = _nested(item_value, "fkYoutubeData_0", "value", "selected", "value")
     if isinstance(youtube, dict) and str(youtube.get("source", "")).upper() == "YOUTUBE":
         return True, "YOUTUBE"
@@ -266,9 +383,17 @@ def _extract_authoritative_state_gallery(
             )
             continue
         if not isinstance(image_url, str):
+            content_type = (
+                str(media_value.get("contentType", "")).strip().upper()
+                if isinstance(media_value, dict)
+                else ""
+            )
+            component_keys = sorted(str(key) for key in item_value if str(key).endswith("_0"))
             raise PipelineError(
                 ErrorCode.GALLERY_AMBIGUOUS,
-                "Unknown multimedia entry had neither an image leaf nor explicit video marker",
+                "Unknown multimedia entry had neither an image leaf nor explicit non-image "
+                f"marker (contentType={content_type or 'missing'}; "
+                f"components={','.join(component_keys) or 'none'})",
                 stage=Stage.GALLERY,
                 retryable=False,
                 image_index=expected_index,
@@ -319,25 +444,31 @@ def _extract_authoritative_state_gallery(
             stage=Stage.GALLERY,
             retryable=False,
         )
-    signatures = {_record_signature(record) for _path, record in jsonld_records}
-    if len(signatures) != 1:
+    structured_asset_sets = _canonical_record_asset_sets(jsonld_records)
+    if not structured_asset_sets or any(not assets for assets in structured_asset_sets):
         raise PipelineError(
             ErrorCode.GALLERY_AMBIGUOUS,
-            "Product JSON-LD was missing or disagreed across active-FSN records",
+            "Product JSON-LD was missing usable active-FSN image corroboration",
             stage=Stage.GALLERY,
             retryable=False,
         )
-    structured_assets = tuple(_asset_identity(url) for url in next(iter(signatures)))
-    state_assets = tuple(
+    state_assets = frozenset(
         _asset_identity(item.original_url or item.normalized_url) for item in accepted
     )
-    if structured_assets != state_assets:
+    all_structured_assets = frozenset(asset for assets in structured_asset_sets for asset in assets)
+    outside_assets = all_structured_assets - state_assets
+    if outside_assets:
         raise PipelineError(
             ErrorCode.PARTIAL_GALLERY,
-            "Embedded gallery did not match the Product JSON-LD image order/set",
+            "Product JSON-LD contained canonical assets outside the owned embedded gallery",
             stage=Stage.GALLERY,
             retryable=False,
         )
+    corroboration = (
+        "exact canonical Product JSON-LD set agreement"
+        if all(assets == state_assets for assets in structured_asset_sets)
+        else "non-conflicting canonical Product JSON-LD subset corroboration"
+    )
     return GalleryExtraction(
         requested_fsn=fsn,
         active_fsn=fsn,
@@ -347,7 +478,7 @@ def _extract_authoritative_state_gallery(
         complete=True,
         ownership_evidence=(
             f"{widget_path}: unique matching widget; per-item productId={fsn}; "
-            "declared counts and Product JSON-LD corroborated"
+            f"declared counts and {corroboration}"
         ),
     )
 
@@ -359,6 +490,8 @@ def _extract_record(
     record: dict[str, Any],
     strategy: ExtractionStrategy,
     config: AppConfig,
+    complete: bool,
+    ownership_evidence: str,
 ) -> GalleryExtraction:
     raw_images = record.get("image")
     if isinstance(raw_images, str):
@@ -460,8 +593,8 @@ def _extract_record(
         strategy=strategy,
         accepted=tuple(accepted),
         rejected=tuple(rejected),
-        complete=True,
-        ownership_evidence=f"{path}.sku={fsn}",
+        complete=complete,
+        ownership_evidence=ownership_evidence,
     )
 
 
@@ -526,12 +659,10 @@ class FlipkartGalleryExtractor:
                     jsonld_records=structured,
                 )
 
-        # Rendered DOM is retained as diagnostic evidence only. The currently
-        # observed boundary has extra thumbnails/overlays and no independent
-        # declared count, so treating a DOM/JSON-LD subset as complete could
-        # create a false No. A future adapter may enable this only after an
-        # observed count/order invariant is fixture-tested.
-        _ = rendered_html
+        if rendered_html:
+            dom_gallery = self._extract_proven_dom_fixture(rendered_html, fsn, structured)
+            if dom_gallery is not None:
+                return dom_gallery
 
         raise PipelineError(
             ErrorCode.GALLERY_NOT_FOUND,
@@ -561,38 +692,136 @@ class FlipkartGalleryExtractor:
             record=record,
             strategy=strategy,
             config=self.config,
+            complete=False,
+            ownership_evidence=(
+                f"{path}.sku={fsn}; Product JSON-LD membership alone does not prove completeness"
+            ),
         )
 
-    def _extract_proven_dom_fixture(self, html: str, fsn: str) -> GalleryExtraction | None:
+    def _extract_proven_dom_fixture(
+        self,
+        html: str,
+        fsn: str,
+        jsonld_records: list[tuple[str, dict[str, Any]]],
+    ) -> GalleryExtraction | None:
         """Strict DOM fallback used only with an explicit active-gallery boundary.
 
-        Current production pages prefer JSON-LD/initial state.  A DOM is accepted
-        only when the container itself carries both ``data-primary-gallery`` and
-        exact ``data-fsn`` ownership evidence.  Hashed CSS classes alone are not
-        treated as proof and broad page-wide ``img`` collection is never used.
+        A DOM is accepted only when the container carries exact active-FSN
+        ownership, an explicit ordinary-image count, and a canonical image set
+        that exactly agrees with every active-FSN Product JSON-LD record. Hashed
+        CSS classes alone are not proof and page-wide ``img`` collection is never
+        used.
         """
 
-        pattern = re.compile(
-            r"<(?P<tag>[a-z0-9]+)[^>]*data-primary-gallery=[\"']true[\"'][^>]*"
-            r"data-fsn=[\"'](?P<fsn>[A-Za-z0-9]+)[\"'][^>]*>(?P<body>.*?)</(?P=tag)>",
-            re.I | re.S,
-        )
-        matches = [match for match in pattern.finditer(html) if match.group("fsn").upper() == fsn]
-        if len(matches) != 1:
+        parser = _PrimaryGalleryHTMLParser()
+        try:
+            parser.feed(html)
+            parser.close()
+        except Exception as exc:
+            raise PipelineError(
+                ErrorCode.PARTIAL_GALLERY,
+                f"Rendered primary-gallery HTML could not be parsed: {type(exc).__name__}",
+                stage=Stage.GALLERY,
+                retryable=False,
+            ) from exc
+        matches = [candidate for candidate in parser.candidates if candidate.fsn == fsn]
+        if not matches:
             return None
-        body = matches[0].group("body")
-        urls: list[str] = []
-        for attr_match in re.finditer(r"\b(?:src|data-src)=[\"']([^\"']+)[\"']", body, re.I):
-            urls.append(attr_match.group(1))
-        for srcset_match in re.finditer(r"\bsrcset=[\"']([^\"']+)[\"']", body, re.I):
-            candidates = [item.strip().split()[0] for item in srcset_match.group(1).split(",")]
-            if candidates:
-                urls.append(candidates[-1])
-        record: dict[str, Any] = {"@type": "Product", "sku": fsn, "image": urls}
-        return _extract_record(
+        if len(matches) != 1:
+            raise PipelineError(
+                ErrorCode.GALLERY_AMBIGUOUS,
+                f"Expected one explicit active-FSN DOM gallery boundary, found {len(matches)}",
+                stage=Stage.GALLERY,
+                retryable=False,
+            )
+        candidate = matches[0]
+        if parser.malformed or parser.has_unclosed_gallery or candidate.malformed_images:
+            raise PipelineError(
+                ErrorCode.PARTIAL_GALLERY,
+                "Rendered primary-gallery boundary contained malformed markup or image entries",
+                stage=Stage.GALLERY,
+                retryable=False,
+            )
+        if not re.fullmatch(r"\d+", candidate.declared_image_count):
+            raise PipelineError(
+                ErrorCode.PARTIAL_GALLERY,
+                "Rendered primary-gallery boundary omitted a valid explicit image count",
+                stage=Stage.GALLERY,
+                retryable=False,
+            )
+        declared_count = int(candidate.declared_image_count)
+        if declared_count <= 0:
+            raise PipelineError(
+                ErrorCode.NO_PRODUCT_IMAGES,
+                "Rendered primary-gallery boundary declared no ordinary product images",
+                stage=Stage.GALLERY,
+                retryable=False,
+            )
+        if declared_count > self.config.max_gallery_images:
+            raise PipelineError(
+                ErrorCode.IMAGE_LIMIT_EXCEEDED,
+                "Complete rendered gallery exceeds the configured safety limit",
+                stage=Stage.GALLERY,
+                retryable=False,
+            )
+        if len(candidate.urls) != declared_count:
+            raise PipelineError(
+                ErrorCode.PARTIAL_GALLERY,
+                "Rendered primary-gallery image count did not match its explicit count",
+                stage=Stage.GALLERY,
+                retryable=False,
+            )
+
+        path = "dom[data-primary-gallery=true][data-fsn][data-image-count]"
+        record: dict[str, Any] = {
+            "@type": "Product",
+            "sku": fsn,
+            "image": candidate.urls,
+        }
+        extracted = _extract_record(
             fsn=fsn,
-            path="dom[data-primary-gallery=true]",
+            path=path,
             record=record,
             strategy=ExtractionStrategy.DOM_PRIMARY_GALLERY,
             config=self.config,
+            complete=False,
+            ownership_evidence=f"{path}: exact data-fsn={fsn}",
+        )
+        if len(extracted.accepted) != declared_count:
+            raise PipelineError(
+                ErrorCode.PARTIAL_GALLERY,
+                "Rendered primary-gallery count included duplicate or invalid image URLs",
+                stage=Stage.GALLERY,
+                retryable=False,
+            )
+
+        structured_asset_sets = _canonical_record_asset_sets(jsonld_records)
+        if not structured_asset_sets or any(not assets for assets in structured_asset_sets):
+            raise PipelineError(
+                ErrorCode.GALLERY_AMBIGUOUS,
+                "Rendered gallery lacked usable active-FSN Product JSON-LD corroboration",
+                stage=Stage.GALLERY,
+                retryable=False,
+            )
+        dom_assets = frozenset(
+            _asset_identity(item.original_url or item.normalized_url) for item in extracted.accepted
+        )
+        if any(assets != dom_assets for assets in structured_asset_sets):
+            raise PipelineError(
+                ErrorCode.PARTIAL_GALLERY,
+                "Rendered primary-gallery canonical set did not exactly match Product JSON-LD",
+                stage=Stage.GALLERY,
+                retryable=False,
+            )
+        return GalleryExtraction(
+            requested_fsn=fsn,
+            active_fsn=fsn,
+            strategy=ExtractionStrategy.DOM_PRIMARY_GALLERY,
+            accepted=extracted.accepted,
+            rejected=extracted.rejected,
+            complete=True,
+            ownership_evidence=(
+                f"{path}: exact data-fsn={fsn}; explicit image count={declared_count}; "
+                "exact canonical Product JSON-LD set agreement"
+            ),
         )

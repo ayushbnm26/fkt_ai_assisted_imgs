@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sqlite3
 import sys
 from collections import Counter
@@ -14,23 +15,50 @@ from typing import Any
 
 from . import __version__
 from .config import AppConfig, load_config_file
-from .exporter import ExportArtifacts, export_results
+from .evidence import EvidenceRepository
+from .exporter import (
+    OFFICIAL_FILENAME,
+    YES_ONLY_FILENAME,
+    ExportArtifacts,
+    export_daily_results,
+    export_results,
+    ist_run_timestamp,
+    validate_results_workbook,
+)
 from .flipkart_client import FlipkartClient, normalize_fsn
 from .gallery_extractor import FlipkartGalleryExtractor
 from .image_fetcher import ImageFetcher
 from .input_loader import assert_source_unchanged, load_input_workbook
 from .logging_setup import close_logging, configure_logging
-from .models import InputDataset, JobStatus
-from .ocr_detector import OCRDetector
+from .models import ErrorCode, InputDataset, JobStatus
+from .ocr_detector import OCRDetector, resize_image_long_edge
 from .pipeline import Pipeline
 from .reports import RunReport, SelectionRecord, write_run_artifacts
 from .run_lock import ProcessLock
 from .sampling import select_deterministic_sample
-from .state_store import StateStore
+from .state_store import JobRecord, StateStore, StateStoreError
 
-EXTRACTION_ADAPTER_VERSION = "flipkart-embedded-multimedia-20260713-v1"
+EXTRACTION_ADAPTER_VERSION = "flipkart-evidence-gallery-20260715-v3"
 _SCOPE_METADATA_KEY = "active_run_scope"
 _PROBE_METADATA_KEY = "probe_provenance"
+_RUN_TIMESTAMP_PATTERN = re.compile(r"\d{8}T\d{6}[+-]\d{4}")
+_SECOND_PASS_ERROR_CODES = frozenset(
+    {
+        ErrorCode.PAGE_TIMEOUT.value,
+        ErrorCode.HTTP_5XX.value,
+        ErrorCode.GALLERY_NOT_FOUND.value,
+        ErrorCode.NO_PRODUCT_IMAGES.value,
+        ErrorCode.PARTIAL_GALLERY.value,
+        ErrorCode.IMAGE_DOWNLOAD_TIMEOUT.value,
+        ErrorCode.IMAGE_HTTP_ERROR.value,
+        ErrorCode.IMAGE_DECODE_FAILED.value,
+        ErrorCode.OCR_TIMEOUT.value,
+        ErrorCode.OCR_FAILED.value,
+        ErrorCode.FSN_DEADLINE_EXCEEDED.value,
+        ErrorCode.BROWSER_CRASH.value,
+        ErrorCode.UNEXPECTED_ERROR.value,
+    }
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -61,19 +89,73 @@ def _parser() -> argparse.ArgumentParser:
     _add_runtime(sample)
     sample.add_argument("--sample-size", type=int)
     sample.add_argument("--seed", type=int)
+    sample.add_argument(
+        "--include-fsn",
+        action="append",
+        dest="include_fsns",
+        metavar="FSN",
+        help="Force this workbook FSN into the bounded sample (repeatable)",
+    )
 
     run = commands.add_parser("run", help="Run/resume a bounded selection or confirmed full input")
     _add_input(run)
     _add_runtime(run)
     run.add_argument("--resume", action="store_true", help="Resume the durable active scope")
-    run.add_argument("--limit", type=int, help="Process the first N unique FSNs (maximum 20)")
+    run.add_argument(
+        "--limit",
+        type=int,
+        help="Process the first N unique FSNs (configured development_limit; hard ceiling 60)",
+    )
     run.add_argument("--full-run", action="store_true", default=None)
     run.add_argument("--confirm-full-run", action="store_true", default=None)
 
-    retry = commands.add_parser("retry-failed", help="Retry retryable and partial jobs")
+    retry = commands.add_parser(
+        "retry-failed",
+        help="Conservatively retry safe unresolved jobs in a bounded checkpoint",
+    )
     _add_runtime(retry)
     retry.add_argument("--full-run", action="store_true", default=None)
     retry.add_argument("--confirm-full-run", action="store_true", default=None)
+
+    daily = commands.add_parser(
+        "daily-run",
+        help="Run a fresh dated snapshot, controlled second pass, and daily export",
+    )
+    _add_input(daily)
+    _add_runtime(daily)
+    daily.add_argument(
+        "--limit",
+        type=int,
+        help="Bounded validation scope (configured development_limit; hard ceiling 60)",
+    )
+    daily.add_argument("--full-run", action="store_true", default=None)
+    daily.add_argument("--confirm-full-run", action="store_true", default=None)
+
+    retry_unresolved = commands.add_parser(
+        "retry-unresolved",
+        help="Retry the active scope's unresolved FSNs with conservative second-pass limits",
+    )
+    _add_runtime(retry_unresolved)
+    retry_unresolved.add_argument(
+        "--fsn",
+        action="append",
+        dest="fsns",
+        help="Retry only this FSN (repeatable; default: unresolved active scope)",
+    )
+    retry_unresolved.add_argument("--full-run", action="store_true", default=None)
+    retry_unresolved.add_argument("--confirm-full-run", action="store_true", default=None)
+
+    validate_output = commands.add_parser(
+        "validate-output",
+        help="Validate latest or selected daily business workbooks against SQLite state",
+    )
+    validate_output.add_argument("--state-db", type=Path)
+    validate_output.add_argument("--output-dir", type=Path)
+    validate_output.add_argument(
+        "--run-dir",
+        type=Path,
+        help="Business output directory (default: <output-dir>/latest)",
+    )
 
     export = commands.add_parser("export", help="Project current canonical SQLite state to Excel")
     export.add_argument("--state-db", type=Path)
@@ -199,6 +281,7 @@ async def _execute(
     from .browser_fallback import BrowserFallback
 
     logger = configure_logging(config.log_dir, config.log_level)
+    evidence_repository = EvidenceRepository(config)
     async with (
         FlipkartClient(config) as page_client,
         ImageFetcher(config) as image_fetcher,
@@ -212,6 +295,7 @@ async def _execute(
             detector,
             gallery_extractor=FlipkartGalleryExtractor(config),
             browser_fallback=browser,
+            evidence_repository=evidence_repository,
             checkpoint_exporter=(
                 (lambda: export_results(store, output_dir=config.output_dir))
                 if export_during_run
@@ -219,13 +303,17 @@ async def _execute(
             ),
             logger=logger,
         )
-        return await pipeline.run(
+        report = await pipeline.run(
             (item.fsn for item in selection),
             selection=selection,
             command=command,
             sample_seed=sample_seed,
             max_attempts=max_attempts,
         )
+    evidence_repository.finalize_review_pack(
+        {fsn: record.status.excel_value for fsn, record in store.result_map().items()}
+    )
+    return report
 
 
 def _persist_scope(
@@ -324,6 +412,36 @@ def _attempt_interrupted_export(
         )
 
 
+def _attempt_interrupted_daily_export(
+    config: AppConfig,
+    store: StateStore,
+    dataset: InputDataset,
+    run_timestamp: str,
+) -> None:
+    """Best-effort three-value daily publication without masking Ctrl+C."""
+
+    try:
+        assert_source_unchanged(dataset)
+        result = export_daily_results(
+            store,
+            dataset,
+            output_root=config.output_dir,
+            run_timestamp=run_timestamp,
+            timezone=config.timezone,
+        )
+        print(
+            "Interrupted; a complete three-value workbook was published from committed state "
+            f"at {result.official_path}.",
+            file=sys.stderr,
+        )
+    except Exception as exc:
+        print(
+            f"Interrupted; daily publication failed ({type(exc).__name__}: {exc}). "
+            f"Committed SQLite state remains resumable at {config.state_db_path}.",
+            file=sys.stderr,
+        )
+
+
 def _print_run_result(
     report: RunReport, artifacts: dict[str, Path], projection: ExportArtifacts | None
 ) -> None:
@@ -397,13 +515,32 @@ def _command_inspect(args: argparse.Namespace, config: AppConfig) -> int:
 def _command_validate_ocr(args: argparse.Namespace, config: AppConfig) -> int:
     detector = OCRDetector(config, tesseract_path=config.tesseract_path)
     positive = detector.detect(config.positive_sample_path)
+    moderate_image = resize_image_long_edge(
+        config.positive_sample_path,
+        config.moderate_image_size,
+    )
+    moderate = detector.detect(moderate_image)
+    recovered = (
+        moderate
+        if moderate.detected
+        else detector.detect(
+            moderate_image,
+            high_resolution_image=config.positive_sample_path,
+        )
+    )
     payload: dict[str, Any] = {
         "positive_path": str(config.positive_sample_path),
         "positive": positive.to_dict(),
+        "operational_resolution_regression": {
+            "moderate_long_edge_pixels": config.moderate_image_size,
+            "moderate": moderate.to_dict(),
+            "high_resolution_recovery_required": not moderate.detected,
+            "final": recovered.to_dict(),
+        },
         "negative": None,
         "negative_note": "No genuine negative image was supplied; no negative claim was fabricated.",
     }
-    success = positive.detected
+    success = positive.detected and recovered.detected
     if args.negative is not None:
         negative = detector.detect(args.negative)
         payload["negative"] = negative.to_dict()
@@ -460,8 +597,12 @@ def _command_sample(args: argparse.Namespace, config: AppConfig) -> int:
             f"Sample size exceeds the hard development limit {config.development_limit}"
         )
     dataset = load_input_workbook(config.input_path, sheet_name=args.sheet)
+    required_fsns = tuple(normalize_fsn(fsn) for fsn in (args.include_fsns or ()))
     selection = select_deterministic_sample(
-        dataset, size=config.sample_size, seed=config.sample_seed
+        dataset,
+        size=config.sample_size,
+        seed=config.sample_seed,
+        required_fsns=required_fsns,
     )
     return _run_bound_selection(
         config,
@@ -519,49 +660,603 @@ def _first_row(dataset: InputDataset, fsn: str) -> int:
     return next(row.row_number for row in dataset.rows if row.normalized_fsn == fsn)
 
 
+def _daily_selection(
+    args: argparse.Namespace,
+    config: AppConfig,
+    dataset: InputDataset,
+) -> tuple[SelectionRecord, ...]:
+    """Select a bounded validation scope or a doubly confirmed complete input."""
+
+    limit = getattr(args, "limit", None)
+    if limit is not None:
+        if limit <= 0 or limit > config.development_limit:
+            raise ValueError(f"--limit must be between 1 and {config.development_limit}")
+        fsns = dataset.unique_fsns[:limit]
+    elif config.full_run and config.confirm_full_run:
+        fsns = dataset.unique_fsns
+    else:
+        raise ValueError(
+            "daily-run requires --limit for a bounded validation run or both "
+            "--full-run and --confirm-full-run for the complete input"
+        )
+    return tuple(SelectionRecord(fsn, _first_row(dataset, fsn)) for fsn in fsns)
+
+
+def _daily_state_path(config: AppConfig, run_timestamp: str) -> Path:
+    """Return a never-shared checkpoint path for one dated daily snapshot."""
+
+    base = config.state_db_path.expanduser()
+    return base.parent / "runs" / run_timestamp / base.name
+
+
+def _checkpoint_run_timestamp(state_path: Path) -> str:
+    """Recover the immutable daily identity encoded in a dated checkpoint path."""
+
+    timestamp = state_path.parent.name
+    if _RUN_TIMESTAMP_PATTERN.fullmatch(timestamp) is None:
+        raise ValueError(
+            "retry-unresolved requires a dated daily checkpoint at "
+            "<state-dir>/runs/<IST_TIMESTAMP>/<database>"
+        )
+    return timestamp
+
+
+def _previous_daily_checkpoint(config: AppConfig, run_timestamp: str) -> Path | None:
+    """Find the newest earlier checkpoint eligible to seed exact-byte OCR cache."""
+
+    base = config.state_db_path.expanduser().resolve()
+    candidates = sorted(
+        (
+            path
+            for path in (base.parent / "runs").glob(f"*/{base.name}")
+            if path.is_file()
+            and _RUN_TIMESTAMP_PATTERN.fullmatch(path.parent.name) is not None
+            and path.parent.name < run_timestamp
+        ),
+        key=lambda path: path.parent.name,
+        reverse=True,
+    )
+    return candidates[0] if candidates else None
+
+
+def _import_previous_ocr_cache(store: StateStore, previous_checkpoint: Path | None) -> int:
+    """Treat cross-day cache reuse as an optional optimization, never a run dependency."""
+
+    if previous_checkpoint is None:
+        return 0
+    store.set_metadata("ocr_cache_source_checkpoint", str(previous_checkpoint))
+    try:
+        imported = store.import_ocr_cache(previous_checkpoint)
+    except StateStoreError as exc:
+        store.set_metadata(
+            "ocr_cache_import_error",
+            f"{type(exc).__name__}: {exc}"[:4096],
+        )
+        store.set_metadata("ocr_cache_imported_entries", "0")
+        return 0
+    store.set_metadata("ocr_cache_imported_entries", str(imported))
+    return imported
+
+
+def _resolve_checkpoint_path(config: AppConfig, *, explicit: bool) -> Path:
+    """Resolve an explicit checkpoint or the newest dated daily checkpoint."""
+
+    configured = config.state_db_path.expanduser().resolve()
+    if explicit:
+        if not configured.is_file():
+            raise ValueError(f"Checkpoint database does not exist: {configured}")
+        return configured
+    daily_root = configured.parent / "runs"
+    candidates = sorted(
+        (path for path in daily_root.glob(f"*/{configured.name}") if path.is_file()),
+        key=lambda path: path.parent.name,
+        reverse=True,
+    )
+    if candidates:
+        return candidates[0]
+    if configured.is_file():
+        return configured
+    raise ValueError(
+        f"No checkpoint exists at {configured} and no dated daily checkpoint was found"
+    )
+
+
+def _second_pass_config(config: AppConfig) -> AppConfig:
+    """Use fresh clients with lower pressure and longer bounded transport waits."""
+
+    return config.with_overrides(
+        page_concurrency=max(1, config.page_concurrency // 2),
+        image_concurrency=max(1, config.image_concurrency // 2),
+        ocr_workers=max(1, config.ocr_workers // 2),
+        connect_timeout_seconds=config.connect_timeout_seconds * 2,
+        read_timeout_seconds=config.read_timeout_seconds * 2,
+        image_timeout_seconds=config.image_timeout_seconds * 2,
+        navigation_timeout_seconds=config.navigation_timeout_seconds * 2,
+        gallery_timeout_seconds=config.gallery_timeout_seconds * 2,
+        fsn_deadline_seconds=config.fsn_deadline_seconds * 2,
+    )
+
+
+def _extended_attempt_ceiling(
+    store: StateStore,
+    fsns: tuple[str, ...],
+    retry_count: int,
+) -> int:
+    """Grant one complete additional pass without resetting attempt history."""
+
+    attempts: list[int] = []
+    for fsn in fsns:
+        record = store.get_job(fsn)
+        if record is None:
+            raise ValueError(f"Checkpoint is missing selected FSN: {fsn}")
+        attempts.append(record.attempts)
+    if not attempts:
+        raise ValueError("Cannot calculate an attempt ceiling for an empty selection")
+    return max(attempts) + retry_count + 1
+
+
+def _write_daily_technical_artifacts(config: AppConfig, report: RunReport) -> dict[str, Path]:
+    """Keep technical reports outside the dated business-output hierarchy."""
+
+    technical_config = config.with_overrides(output_dir=config.artifact_dir / "technical")
+    return write_run_artifacts(technical_config, report)
+
+
+def _expected_business_rows(
+    dataset: InputDataset,
+    store: StateStore,
+) -> list[tuple[str, str]]:
+    jobs = store.result_map()
+    rows: list[tuple[str, str]] = []
+    for row in dataset.rows:
+        record = jobs.get(row.normalized_fsn) if row.normalized_fsn is not None else None
+        rows.append(
+            (
+                row.original_fsn,
+                "Can't Confirm" if record is None else record.status.excel_value,
+            )
+        )
+    return rows
+
+
+def _safe_second_pass_fsns(
+    selection: tuple[SelectionRecord, ...],
+    jobs: dict[str, JobRecord],
+) -> tuple[str, ...]:
+    """Select only transient technical failures for a controlled second pass."""
+
+    def is_access_control_response(job: JobRecord) -> bool:
+        """Recognize image-level access controls hidden by the generic error code."""
+
+        if job.error_code != ErrorCode.IMAGE_HTTP_ERROR.value:
+            return False
+        raw_status = job.evidence.get("http_status")
+        if not isinstance(raw_status, (int, str)):
+            return False
+        try:
+            return int(raw_status) in {403, 429}
+        except (TypeError, ValueError):
+            return False
+
+    return tuple(
+        item.fsn
+        for item in selection
+        if not jobs[item.fsn].definitive
+        and jobs[item.fsn].status is not JobStatus.IN_PROGRESS
+        and not is_access_control_response(jobs[item.fsn])
+        and (
+            jobs[item.fsn].status is JobStatus.PENDING
+            or jobs[item.fsn].error_code in _SECOND_PASS_ERROR_CODES
+        )
+    )
+
+
+def _daily_result_payload(
+    *,
+    state_db: Path,
+    reports: tuple[RunReport, ...],
+    technical_artifacts: tuple[dict[str, Path], ...],
+    projection: ExportArtifacts,
+    requeued_count: int,
+    imported_ocr_cache_entries: int = 0,
+) -> dict[str, Any]:
+    return {
+        "state_db": str(state_db),
+        "passes": [
+            {
+                "run_id": report.run_id,
+                "command": report.command,
+                "selected_fsns": len(report.selection),
+                "status_counts": report.status_counts,
+                "timing_statistics_seconds": report.timing_statistics,
+                "technical_artifacts": {
+                    key: str(path) for key, path in technical_artifacts[index].items()
+                },
+            }
+            for index, report in enumerate(reports)
+        ],
+        "second_pass_requeued": requeued_count,
+        "imported_ocr_cache_entries": imported_ocr_cache_entries,
+        "excel": {
+            "rows": projection.row_count,
+            "unresolved": projection.unresolved_count,
+            "results": str(projection.official_path),
+            "yes_only": str(projection.yes_only_path),
+            "newly_detected": str(projection.newly_detected_path),
+            "no_longer_detected": str(projection.no_longer_detected_path),
+            "comparison_available": projection.comparison_available,
+            "run_directory": (
+                None if projection.run_directory is None else str(projection.run_directory)
+            ),
+            "latest_directory": (
+                None if projection.latest_directory is None else str(projection.latest_directory)
+            ),
+        },
+    }
+
+
+def _command_daily_run(args: argparse.Namespace, config: AppConfig) -> int:
+    """Run one fresh page/gallery snapshot and a controlled unresolved second pass."""
+
+    run_timestamp = ist_run_timestamp(config.timezone)
+    state_path = _daily_state_path(config, run_timestamp).expanduser().resolve()
+    previous_checkpoint = _previous_daily_checkpoint(config, run_timestamp)
+    output_run_dir = config.output_dir.expanduser().resolve() / "runs" / run_timestamp
+    if state_path.exists():
+        raise ValueError(f"Fresh daily checkpoint already exists: {state_path}")
+    if output_run_dir.exists():
+        raise ValueError(f"Fresh daily output directory already exists: {output_run_dir}")
+
+    daily_config = config.with_overrides(state_db_path=state_path)
+    dataset = load_input_workbook(daily_config.input_path, sheet_name=args.sheet)
+    selection = _daily_selection(args, daily_config, dataset)
+    daily_config.ensure_directories()
+    detector = OCRDetector(daily_config, tesseract_path=daily_config.tesseract_path)
+    reports: list[RunReport] = []
+    technical: list[dict[str, Path]] = []
+    queued: tuple[str, ...] = ()
+    imported_ocr_cache_entries = 0
+
+    with ProcessLock(state_path), StateStore(state_path) as store:
+        imported_ocr_cache_entries = _import_previous_ocr_cache(store, previous_checkpoint)
+        _bind(store, dataset, daily_config, detector)
+        first_max_attempts = daily_config.retry_count + 1
+        _persist_scope(
+            store,
+            selection,
+            command="daily-run",
+            seed=None,
+            max_attempts=first_max_attempts,
+        )
+        try:
+            first_report = asyncio.run(
+                _execute(
+                    daily_config,
+                    store,
+                    detector,
+                    selection,
+                    command="daily-run:first-pass",
+                    max_attempts=first_max_attempts,
+                    export_during_run=False,
+                )
+            )
+        except KeyboardInterrupt:
+            _attempt_interrupted_daily_export(
+                daily_config,
+                store,
+                dataset,
+                run_timestamp,
+            )
+            raise
+        reports.append(first_report)
+        technical.append(_write_daily_technical_artifacts(daily_config, first_report))
+
+        current = store.result_map()
+        unresolved_fsns = _safe_second_pass_fsns(selection, current)
+        queued = store.requeue_unresolved(unresolved_fsns)
+        if queued:
+            second_config = _second_pass_config(daily_config)
+            second_detector = OCRDetector(
+                second_config,
+                tesseract_path=second_config.tesseract_path,
+            )
+            _bind(store, dataset, second_config, second_detector)
+            by_fsn = {item.fsn: item for item in selection}
+            second_selection = tuple(by_fsn[fsn] for fsn in queued)
+            second_max_attempts = _extended_attempt_ceiling(
+                store,
+                queued,
+                second_config.retry_count,
+            )
+            try:
+                second_report = asyncio.run(
+                    _execute(
+                        second_config,
+                        store,
+                        second_detector,
+                        second_selection,
+                        command="daily-run:second-pass",
+                        max_attempts=second_max_attempts,
+                        export_during_run=False,
+                    )
+                )
+            except KeyboardInterrupt:
+                _attempt_interrupted_daily_export(
+                    second_config,
+                    store,
+                    dataset,
+                    run_timestamp,
+                )
+                raise
+            reports.append(second_report)
+            technical.append(_write_daily_technical_artifacts(second_config, second_report))
+
+        assert_source_unchanged(dataset)
+        projection = export_daily_results(
+            store,
+            dataset,
+            output_root=daily_config.output_dir,
+            run_timestamp=run_timestamp,
+            timezone=daily_config.timezone,
+        )
+        payload = _daily_result_payload(
+            state_db=state_path,
+            reports=tuple(reports),
+            technical_artifacts=tuple(technical),
+            projection=projection,
+            requeued_count=len(queued),
+            imported_ocr_cache_entries=imported_ocr_cache_entries,
+        )
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+def _command_retry_unresolved(args: argparse.Namespace, config: AppConfig) -> int:
+    """Retry only unresolved work from the durable active scope."""
+
+    state_path = _resolve_checkpoint_path(
+        config,
+        explicit=getattr(args, "state_db", None) is not None,
+    )
+    retry_config = _second_pass_config(config.with_overrides(state_db_path=state_path))
+    output_timestamp = _checkpoint_run_timestamp(state_path)
+    retry_config.ensure_directories()
+
+    with ProcessLock(state_path), StateStore(state_path) as store:
+        store.reclaim_stale_in_progress(0)
+        dataset = store.get_bound_input()
+        if dataset is None:
+            raise ValueError("Checkpoint has no bound input manifest")
+        assert_source_unchanged(dataset)
+        jobs = store.result_map()
+        scope = _stored_scope(store)
+        scoped = (
+            scope.selection
+            if scope is not None
+            else tuple(
+                SelectionRecord(job.fsn, _first_row(dataset, job.fsn))
+                for job in jobs.values()
+                if job.status is not JobStatus.PENDING
+            )
+        )
+        by_fsn = {item.fsn: item for item in scoped}
+        missing_scope = [item.fsn for item in scoped if item.fsn not in jobs]
+        if missing_scope:
+            raise ValueError(
+                "Durable active scope references missing checkpoint FSN(s): "
+                + ", ".join(missing_scope)
+            )
+        requested_values = getattr(args, "fsns", None)
+        if requested_values:
+            requested = tuple(dict.fromkeys(normalize_fsn(value) for value in requested_values))
+            unknown = [fsn for fsn in requested if fsn not in jobs]
+            if unknown:
+                raise ValueError(f"Unknown checkpoint FSN(s): {', '.join(unknown)}")
+            outside_scope = [fsn for fsn in requested if fsn not in by_fsn]
+            if scope is not None and outside_scope:
+                raise ValueError(
+                    "Requested FSN(s) are outside the durable active scope: "
+                    + ", ".join(outside_scope)
+                )
+            candidates = tuple(
+                by_fsn.get(fsn, SelectionRecord(fsn, _first_row(dataset, fsn))) for fsn in requested
+            )
+        else:
+            candidates = scoped
+        eligible_fsns = set(_safe_second_pass_fsns(candidates, jobs))
+        selection = tuple(item for item in candidates if item.fsn in eligible_fsns)
+        if len(selection) > retry_config.development_limit and not (
+            retry_config.full_run and retry_config.confirm_full_run
+        ):
+            raise ValueError(
+                "Unresolved retry scope exceeds the development limit; both full-run "
+                "confirmation flags are required"
+            )
+        if not selection:
+            # A prior run may have committed every SQLite result and then lost
+            # its publication to an interruption or locked destination. Export
+            # is therefore useful recovery work even when no OCR retry remains.
+            projection = export_daily_results(
+                store,
+                dataset,
+                output_root=retry_config.output_dir,
+                run_timestamp=output_timestamp,
+                timezone=retry_config.timezone,
+            )
+            payload = _daily_result_payload(
+                state_db=state_path,
+                reports=(),
+                technical_artifacts=(),
+                projection=projection,
+                requeued_count=0,
+            )
+            payload["message"] = "No safely retryable jobs; daily outputs were republished"
+            print(json.dumps(payload, indent=2, sort_keys=True))
+            return 0
+
+        detector = OCRDetector(retry_config, tesseract_path=retry_config.tesseract_path)
+        _bind(store, dataset, retry_config, detector)
+        queued = store.requeue_unresolved(item.fsn for item in selection)
+        selected_by_fsn = {item.fsn: item for item in selection}
+        queued_selection = tuple(selected_by_fsn[fsn] for fsn in queued)
+        max_attempts = _extended_attempt_ceiling(
+            store,
+            queued,
+            retry_config.retry_count,
+        )
+        try:
+            report = asyncio.run(
+                _execute(
+                    retry_config,
+                    store,
+                    detector,
+                    queued_selection,
+                    command="retry-unresolved",
+                    max_attempts=max_attempts,
+                    export_during_run=False,
+                )
+            )
+        except KeyboardInterrupt:
+            _attempt_interrupted_daily_export(
+                retry_config,
+                store,
+                dataset,
+                output_timestamp,
+            )
+            raise
+        technical = _write_daily_technical_artifacts(retry_config, report)
+        assert_source_unchanged(dataset)
+        projection = export_daily_results(
+            store,
+            dataset,
+            output_root=retry_config.output_dir,
+            run_timestamp=output_timestamp,
+            timezone=retry_config.timezone,
+        )
+        payload = _daily_result_payload(
+            state_db=state_path,
+            reports=(report,),
+            technical_artifacts=(technical,),
+            projection=projection,
+            requeued_count=len(queued),
+        )
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+def _command_validate_output(args: argparse.Namespace, config: AppConfig) -> int:
+    """Validate the mandatory full and Yes-only workbooks against SQLite state."""
+
+    state_path = _resolve_checkpoint_path(
+        config,
+        explicit=getattr(args, "state_db", None) is not None,
+    )
+    output_directory = (
+        args.run_dir.expanduser().resolve()
+        if getattr(args, "run_dir", None) is not None
+        else config.output_dir.expanduser().resolve() / "latest"
+    )
+    with ProcessLock(state_path), StateStore(state_path) as store:
+        dataset = store.get_bound_input()
+        if dataset is None:
+            raise ValueError("Checkpoint has no bound input manifest")
+        assert_source_unchanged(dataset)
+        expected = _expected_business_rows(dataset, store)
+        expected_yes = [row for row in expected if row[1] == "Yes"]
+        full_path = output_directory / OFFICIAL_FILENAME
+        yes_path = output_directory / YES_ONLY_FILENAME
+        validate_results_workbook(
+            full_path,
+            expected,
+            definitive=all(value in {"Yes", "No"} for _, value in expected),
+        )
+        validate_results_workbook(yes_path, expected_yes, definitive=True)
+    print(
+        json.dumps(
+            {
+                "valid": True,
+                "state_db": str(state_path),
+                "output_directory": str(output_directory),
+                "rows": len(expected),
+                "yes_rows": len(expected_yes),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
 def _command_retry(args: argparse.Namespace, config: AppConfig) -> int:
-    config.ensure_directories()
-    detector = OCRDetector(config, tesseract_path=config.tesseract_path)
-    with ProcessLock(config.state_db_path), StateStore(config.state_db_path) as store:
+    retry_config = _second_pass_config(config)
+    retry_config.ensure_directories()
+    with ProcessLock(retry_config.state_db_path), StateStore(retry_config.state_db_path) as store:
+        store.reclaim_stale_in_progress(0)
         dataset = store.get_bound_input()
         if dataset is None:
             raise ValueError(
                 "Checkpoint has no bound input; retry-failed cannot determine row order"
             )
         assert_source_unchanged(dataset)
-        _bind(store, dataset, config, detector)
-        jobs = store.list_jobs({JobStatus.RETRYABLE_ERROR, JobStatus.PARTIAL})
-        selection = tuple(SelectionRecord(job.fsn, _first_row(dataset, job.fsn)) for job in jobs)
+        jobs = store.result_map()
+        scope = _stored_scope(store)
+        scoped = (
+            scope.selection
+            if scope is not None
+            else tuple(
+                SelectionRecord(fsn, _first_row(dataset, fsn))
+                for fsn in dataset.unique_fsns
+                if fsn in jobs
+            )
+        )
+        missing_scope = [item.fsn for item in scoped if item.fsn not in jobs]
+        if missing_scope:
+            raise ValueError(
+                "Durable active scope references missing checkpoint FSN(s): "
+                + ", ".join(missing_scope)
+            )
+        eligible = set(_safe_second_pass_fsns(scoped, jobs))
+        selection = tuple(item for item in scoped if item.fsn in eligible)
         if not selection:
-            print(json.dumps({"retried": 0, "message": "No retryable jobs"}, indent=2))
+            print(
+                json.dumps(
+                    {"retried": 0, "message": "No safely retryable unresolved jobs"},
+                    indent=2,
+                )
+            )
             return 0
-        if len(selection) > config.development_limit and not (
-            config.full_run and config.confirm_full_run
+        if len(selection) > retry_config.development_limit and not (
+            retry_config.full_run and retry_config.confirm_full_run
         ):
             raise ValueError("Retry scope exceeds development limit; confirm a full run")
-        max_attempts = max(job.attempts for job in jobs) + config.retry_count + 1
-        _persist_scope(
+        detector = OCRDetector(
+            retry_config,
+            tesseract_path=retry_config.tesseract_path,
+        )
+        _bind(store, dataset, retry_config, detector)
+        queued = store.requeue_unresolved(item.fsn for item in selection)
+        by_fsn = {item.fsn: item for item in selection}
+        queued_selection = tuple(by_fsn[fsn] for fsn in queued)
+        max_attempts = _extended_attempt_ceiling(
             store,
-            selection,
-            command="retry-failed",
-            seed=None,
-            max_attempts=max_attempts,
+            queued,
+            retry_config.retry_count,
         )
         try:
             report = asyncio.run(
                 _execute(
-                    config,
+                    retry_config,
                     store,
                     detector,
-                    selection,
-                    command="retry-failed",
+                    queued_selection,
+                    command="retry-failed:controlled-second-pass",
                     max_attempts=max_attempts,
                 )
             )
         except KeyboardInterrupt:
-            _attempt_interrupted_export(config, store, dataset)
+            _attempt_interrupted_export(retry_config, store, dataset)
             raise
-        artifacts, projection = _finish_run(config, store, dataset, report)
+        artifacts, projection = _finish_run(retry_config, store, dataset, report)
         _print_run_result(report, artifacts, projection)
     return 0
 
@@ -600,6 +1295,9 @@ def main(argv: list[str] | None = None) -> int:
             "sample": _command_sample,
             "run": _command_run,
             "retry-failed": _command_retry,
+            "daily-run": _command_daily_run,
+            "retry-unresolved": _command_retry_unresolved,
+            "validate-output": _command_validate_output,
         }
         if args.command == "export":
             return _command_export(config)

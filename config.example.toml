@@ -2,28 +2,49 @@
 input_path = "flipkart test.xlsx"
 output_dir = "output"
 state_db_path = "state/checkpoint.db"
+log_dir = "logs"
+artifact_dir = "artifacts"
+positive_sample_path = "img.webp"
+# tesseract_path = 'C:\Program Files\Tesseract-OCR\tesseract.exe'
 
 sample_size = 12
 sample_seed = 20260713
+# Default bounded-run limit. Use 60 only for the reviewed validation stage;
+# values above the hard 60-FSN ceiling are rejected.
+development_limit = 20
 page_concurrency = 4
 image_concurrency = 8
 browser_concurrency = 1
 ocr_workers = 2
 
 connect_timeout_seconds = 5.0
-read_timeout_seconds = 15.0
-image_timeout_seconds = 10.0
+read_timeout_seconds = 25.0
+image_timeout_seconds = 15.0
 decode_timeout_seconds = 5.0
-navigation_timeout_seconds = 15.0
-ocr_timeout_seconds = 5.0
-fsn_deadline_seconds = 45.0
+navigation_timeout_seconds = 25.0
+gallery_timeout_seconds = 15.0
+ocr_timeout_seconds = 8.0
+ocr_image_budget_seconds = 35.0
+fsn_deadline_seconds = 90.0
+cleanup_grace_seconds = 3.0
 retry_count = 2
+base_retry_delay_seconds = 0.75
 
+max_page_bytes = 5242880
 max_image_bytes = 20971520
 max_image_pixels = 40000000
+min_image_dimension = 100
 max_gallery_images = 40
 max_browser_json_bytes = 10485760
 max_browser_json_responses = 32
+moderate_image_size = 832
+high_image_size = 1600
+ocr_upscale_factor = 4
+ocr_match_threshold = 90.0
+ocr_borderline_threshold = 78.0
 debug_retain_images = false
+positive_evidence_retention_days = 90
+high_resolution_recheck = true
+timezone = "Asia/Kolkata"
 headless = true
 log_level = "INFO"

@@ -6,15 +6,36 @@ import hashlib
 import json
 import tomllib
 from dataclasses import asdict, dataclass, fields, replace
+from datetime import timedelta, tzinfo
+from datetime import timezone as fixed_timezone
 from pathlib import Path
 from typing import Any, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DEFAULT_ROIS: tuple[tuple[float, float, float, float], ...] = (
     (0.73, 0.935, 0.995, 0.995),
     (0.68, 0.920, 0.995, 0.995),
     (0.62, 0.890, 0.995, 0.995),
+    (0.50, 0.840, 1.000, 1.000),
+    (0.00, 0.800, 1.000, 1.000),
 )
-DEVELOPMENT_HARD_LIMIT = 20
+DEVELOPMENT_HARD_LIMIT = 60
+_FALLBACK_TIMEZONES = {
+    "Asia/Kolkata": fixed_timezone(timedelta(hours=5, minutes=30), name="Asia/Kolkata"),
+    "Asia/Calcutta": fixed_timezone(timedelta(hours=5, minutes=30), name="Asia/Kolkata"),
+}
+
+
+def resolve_timezone(timezone_name: str) -> tzinfo:
+    """Resolve a timezone name, falling back to fixed IST when zone data is absent."""
+
+    try:
+        return ZoneInfo(timezone_name)
+    except ZoneInfoNotFoundError:
+        fallback = _FALLBACK_TIMEZONES.get(timezone_name)
+        if fallback is not None:
+            return fallback
+        raise ValueError(f"Unknown IANA timezone: {timezone_name}") from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,13 +59,14 @@ class AppConfig:
     ocr_workers: int = 2
 
     connect_timeout_seconds: float = 5.0
-    read_timeout_seconds: float = 15.0
-    image_timeout_seconds: float = 10.0
+    read_timeout_seconds: float = 25.0
+    image_timeout_seconds: float = 15.0
     decode_timeout_seconds: float = 5.0
-    navigation_timeout_seconds: float = 15.0
-    gallery_timeout_seconds: float = 10.0
-    ocr_timeout_seconds: float = 5.0
-    fsn_deadline_seconds: float = 45.0
+    navigation_timeout_seconds: float = 25.0
+    gallery_timeout_seconds: float = 15.0
+    ocr_timeout_seconds: float = 8.0
+    ocr_image_budget_seconds: float = 35.0
+    fsn_deadline_seconds: float = 90.0
     cleanup_grace_seconds: float = 3.0
     retry_count: int = 2
     base_retry_delay_seconds: float = 0.75
@@ -58,13 +80,16 @@ class AppConfig:
     min_image_dimension: int = 100
     max_gallery_images: int = 40
     moderate_image_size: int = 832
-    high_image_size: int = 1500
+    high_image_size: int = 1600
 
     ocr_rois: tuple[tuple[float, float, float, float], ...] = DEFAULT_ROIS
     ocr_upscale_factor: int = 4
     ocr_match_threshold: float = 90.0
     ocr_borderline_threshold: float = 78.0
     debug_retain_images: bool = False
+    positive_evidence_retention_days: int = 90
+    high_resolution_recheck: bool = True
+    timezone: str = "Asia/Kolkata"
 
     log_level: str = "INFO"
     headless: bool = True
@@ -73,12 +98,13 @@ class AppConfig:
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0 Safari/537.36"
     )
     allowed_page_hosts: tuple[str, ...] = ("flipkart.com", "www.flipkart.com")
-    # Exact hosts observed carrying the active product's gallery on 2026-07-13.
-    # Host membership validates destination safety; it never proves ownership.
+    # Flipkart's image CDN uses changing first-party hostnames. Host membership
+    # validates destination safety only; gallery ownership is proven separately.
     allowed_media_host_suffixes: tuple[str, ...] = (
         "rukminim1.flixcart.com",
         "rukmini1.flixcart.com",
         "rukminim2.flixcart.com",
+        ".flixcart.com",
     )
     full_run: bool = False
     confirm_full_run: bool = False
@@ -102,6 +128,7 @@ class AppConfig:
             "moderate_image_size": self.moderate_image_size,
             "high_image_size": self.high_image_size,
             "ocr_upscale_factor": self.ocr_upscale_factor,
+            "positive_evidence_retention_days": self.positive_evidence_retention_days,
         }
         for name, int_value in positive_ints.items():
             if int_value <= 0:
@@ -114,6 +141,7 @@ class AppConfig:
             "navigation_timeout_seconds": self.navigation_timeout_seconds,
             "gallery_timeout_seconds": self.gallery_timeout_seconds,
             "ocr_timeout_seconds": self.ocr_timeout_seconds,
+            "ocr_image_budget_seconds": self.ocr_image_budget_seconds,
             "fsn_deadline_seconds": self.fsn_deadline_seconds,
             "cleanup_grace_seconds": self.cleanup_grace_seconds,
         }
@@ -143,6 +171,10 @@ class AppConfig:
             raise ValueError("A full run requires both full_run and confirm_full_run")
         if self.input_path.expanduser().resolve() == self.state_db_path.expanduser().resolve():
             raise ValueError("state_db_path cannot be the immutable input workbook")
+        try:
+            resolve_timezone(self.timezone)
+        except ValueError as exc:
+            raise ValueError(f"Unknown IANA timezone: {self.timezone}") from exc
 
     def with_overrides(self, **values: Any) -> AppConfig:
         return replace(self, **values)
@@ -170,6 +202,7 @@ class AppConfig:
             "ocr_upscale_factor",
             "ocr_match_threshold",
             "ocr_borderline_threshold",
+            "high_resolution_recheck",
             "allowed_page_hosts",
             "allowed_media_host_suffixes",
         )

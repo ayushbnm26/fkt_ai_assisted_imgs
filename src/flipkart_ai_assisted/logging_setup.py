@@ -37,6 +37,61 @@ class JsonLineFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
+def _format_duration(seconds: object) -> str:
+    if not isinstance(seconds, (int, float, str)):
+        return "n/a"
+    try:
+        value = max(0.0, float(seconds))
+    except (TypeError, ValueError):
+        return "n/a"
+    if value < 60:
+        return f"{value:.1f}s"
+    minutes, remainder = divmod(round(value), 60)
+    if minutes < 60:
+        return f"{minutes}m {remainder:02d}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m"
+
+
+def _format_int(value: object, default: int = 0) -> str:
+    if not isinstance(value, (int, float, str)):
+        return str(default)
+    try:
+        return str(int(value))
+    except (TypeError, ValueError):
+        return str(default)
+
+
+class ConsoleFormatter(logging.Formatter):
+    """Render operator progress as clean one-line status updates."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        if getattr(record, "event", None) != "progress":
+            prefix = f"{record.levelname}: " if record.levelno >= logging.WARNING else ""
+            return f"{prefix}{record.getMessage()}"
+
+        completed = _format_int(getattr(record, "completed", None))
+        requested = _format_int(getattr(record, "requested", None))
+        fsn = str(getattr(record, "current_fsn", "") or "")
+        result = str(getattr(record, "result", "") or getattr(record, "status", "UNKNOWN"))
+        attempts = _format_int(getattr(record, "attempts", None), default=1)
+        elapsed = _format_duration(getattr(record, "fsn_elapsed_seconds", None))
+        eta = _format_duration(getattr(record, "eta_seconds", None))
+        images = _format_int(getattr(record, "images_accepted", None))
+        ocr = _format_int(getattr(record, "ocr_invocations", None))
+        cache = _format_int(getattr(record, "cache_hits", None))
+        yes = _format_int(getattr(record, "yes", None))
+        no = _format_int(getattr(record, "no", None))
+        unresolved = _format_int(getattr(record, "unresolved", None))
+        error_code = getattr(record, "error_code", None)
+        suffix = f" | {error_code}" if error_code else ""
+        return (
+            f"[{completed}/{requested}] FSN {fsn} | {result} | {elapsed} | "
+            f"attempts {attempts} | images {images} | OCR {ocr} | cache {cache} | "
+            f"totals Yes {yes}, No {no}, Can't Confirm {unresolved} | ETA {eta}{suffix}"
+        )
+
+
 def configure_logging(log_dir: Path, level: str = "INFO") -> logging.Logger:
     """Configure application handlers once and return the package logger."""
 
@@ -48,7 +103,7 @@ def configure_logging(log_dir: Path, level: str = "INFO") -> logging.Logger:
         return logger
 
     console = logging.StreamHandler(sys.stderr)
-    console.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+    console.setFormatter(ConsoleFormatter())
     console.setLevel(logger.level)
 
     json_handler = logging.FileHandler(log_dir / "run.jsonl", encoding="utf-8")

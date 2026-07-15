@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfoNotFoundError
 
 import pytest
 
+import flipkart_ai_assisted.config as config
 from flipkart_ai_assisted.config import AppConfig
 from flipkart_ai_assisted.models import (
     ErrorCode,
@@ -22,11 +24,11 @@ def test_retry_after_parses_delta_and_http_date_without_trusting_malformed_value
     assert parse_retry_after("not-a-delay", now=now) is None
 
 
-def test_only_definitive_statuses_have_excel_values() -> None:
+def test_all_technical_statuses_project_to_the_three_value_contract() -> None:
     assert JobStatus.YES.excel_value == "Yes"
     assert JobStatus.NO.excel_value == "No"
     assert all(
-        status.excel_value is None
+        status.excel_value == "Can't Confirm"
         for status in JobStatus
         if status not in {JobStatus.YES, JobStatus.NO}
     )
@@ -64,7 +66,7 @@ def test_config_rejects_unsafe_values() -> None:
     with pytest.raises(ValueError, match="state_db_path"):
         AppConfig(input_path=Path("same.xlsx"), state_db_path=Path("same.xlsx"))
     with pytest.raises(ValueError, match="immutable safety ceiling"):
-        AppConfig(development_limit=21)
+        AppConfig(development_limit=61)
     with pytest.raises(ValueError, match="base_retry_delay_seconds"):
         AppConfig(base_retry_delay_seconds=-0.1)
 
@@ -76,3 +78,18 @@ def test_config_semantic_fingerprint_ignores_output_location() -> None:
     changed = first.with_overrides(ocr_match_threshold=92.0)
     assert first.semantic_fingerprint() != changed.semantic_fingerprint()
     assert ErrorCode.OCR_TIMEOUT.value == "OCR_TIMEOUT"
+
+
+def test_timezone_resolution_falls_back_to_fixed_ist_when_zoneinfo_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing(_timezone_name: str) -> object:
+        raise ZoneInfoNotFoundError("missing tzdata")
+
+    monkeypatch.setattr(config, "ZoneInfo", missing)
+
+    tz = config.resolve_timezone("Asia/Kolkata")
+    assert datetime(2026, 7, 13, 8, 0, tzinfo=UTC).astimezone(tz).utcoffset() == timedelta(
+        hours=5, minutes=30
+    )
+    assert AppConfig(timezone="Asia/Kolkata").timezone == "Asia/Kolkata"

@@ -346,8 +346,10 @@ async def _read_json_response(response: _ResponseLike, max_bytes: int) -> tuple[
     headers = {key.lower(): value for key, value in response.headers.items()}
     advertised = headers.get("content-length")
     try:
-        if advertised is not None and int(advertised) > max_bytes:
-            return None
+        if advertised is not None:
+            advertised_bytes = int(advertised)
+            if advertised_bytes < 0 or advertised_bytes > max_bytes:
+                return None
     except ValueError:
         return None
     try:
@@ -639,14 +641,24 @@ class BrowserFallback:
                 )
             advertised = headers.get("content-length")
             try:
-                if advertised is not None and int(advertised) > self.config.max_page_bytes:
-                    raise PipelineError(
-                        ErrorCode.PAGE_NOT_FOUND,
-                        "Browser main HTML exceeded the configured byte limit",
-                        stage=Stage.BROWSER,
-                        retryable=False,
-                        url=final_url,
-                    )
+                if advertised is not None:
+                    advertised_bytes = int(advertised)
+                    if advertised_bytes < 0:
+                        raise PipelineError(
+                            ErrorCode.PAGE_NOT_FOUND,
+                            "Browser main response had a negative Content-Length",
+                            stage=Stage.BROWSER,
+                            retryable=False,
+                            url=final_url,
+                        )
+                    if advertised_bytes > self.config.max_page_bytes:
+                        raise PipelineError(
+                            ErrorCode.PAGE_NOT_FOUND,
+                            "Browser main HTML exceeded the configured byte limit",
+                            stage=Stage.BROWSER,
+                            retryable=False,
+                            url=final_url,
+                        )
             except ValueError as exc:
                 raise PipelineError(
                     ErrorCode.PAGE_NOT_FOUND,

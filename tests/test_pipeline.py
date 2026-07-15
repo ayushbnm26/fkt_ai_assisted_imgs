@@ -60,7 +60,7 @@ def _media(
     return GalleryMedia(
         requested_fsn=fsn,
         verified_active_fsn=fsn,
-        extraction_strategy=ExtractionStrategy.STRUCTURED_DATA,
+        extraction_strategy=ExtractionStrategy.EMBEDDED_STATE,
         gallery_index=index,
         source_path=f"$.product.media[{index}]",
         original_url=url,
@@ -81,7 +81,7 @@ def _gallery(
     return GalleryExtraction(
         requested_fsn=fsn,
         active_fsn=fsn,
-        strategy=ExtractionStrategy.STRUCTURED_DATA,
+        strategy=ExtractionStrategy.EMBEDDED_STATE,
         accepted=tuple(_media(fsn, index) for index in accepted_indices),
         rejected=rejected,
         complete=complete,
@@ -170,8 +170,8 @@ class FakeImageFetcher:
             content=content,
             content_type="image/jpeg",
             sha256=hashlib.sha256(content).hexdigest(),
-            width=832,
-            height=832,
+            width=1600 if "/1600/1600/" in media.normalized_url else 832,
+            height=1600 if "/1600/1600/" in media.normalized_url else 832,
             elapsed_seconds=0.001,
             decode_elapsed_seconds=0.001,
         )
@@ -206,12 +206,14 @@ class FakeBrowserCapture:
 
 
 class FakeBrowserFallback:
-    def __init__(self, capture: FakeBrowserCapture) -> None:
+    def __init__(self, capture: FakeBrowserCapture | BaseException) -> None:
         self.result = capture
         self.calls: list[str] = []
 
     async def capture(self, fsn: str) -> FakeBrowserCapture:
         self.calls.append(fsn)
+        if isinstance(self.result, BaseException):
+            raise self.result
         return self.result
 
 
@@ -228,6 +230,11 @@ def _config(**overrides: object) -> AppConfig:
         retry_count=0,
         base_retry_delay_seconds=0.001,
         fsn_deadline_seconds=1.0,
+        # Most unit tests isolate orchestration rather than the production
+        # escalation policy. Matching sizes makes the high URL byte-identical;
+        # dedicated regressions below exercise the two-resolution path.
+        moderate_image_size=832,
+        high_image_size=832,
     )
     return defaults.with_overrides(**overrides)
 
@@ -401,6 +408,31 @@ async def test_incomplete_gallery_is_partial_and_never_no(store: StateStore) -> 
 
 
 @pytest.mark.asyncio
+async def test_complete_gallery_with_wrong_media_ownership_fails_closed(
+    store: StateStore,
+) -> None:
+    store.seed_jobs([FSN])
+    fetcher = FakeImageFetcher()
+    detector = FakeDetector()
+    wrong_media = replace(_media(FSN, 0), verified_active_fsn="OTHER0001")
+    extractor = FakeGalleryExtractor(
+        factory=lambda page: replace(_gallery(page.active_fsn), accepted=(wrong_media,))
+    )
+
+    result = (
+        await _pipeline(store, fetcher=fetcher, detector=detector, extractor=extractor).run(
+            [FSN], max_attempts=1
+        )
+    ).fsns[0]
+
+    assert result.status == JobStatus.BLOCKED.value
+    assert result.error_code == ErrorCode.GALLERY_AMBIGUOUS.value
+    assert result.definitive is False
+    assert fetcher.calls == []
+    assert detector.calls == []
+
+
+@pytest.mark.asyncio
 async def test_fsn_deadline_is_partial_and_never_no(store: StateStore) -> None:
     store.seed_jobs([FSN])
     client = FakePageClient(delay_seconds=0.2)
@@ -498,17 +530,137 @@ async def test_duplicate_bytes_and_persistent_cache_reuse_one_ocr_decision(
     assert [item.status for item in report.fsns] == [JobStatus.NO.value, JobStatus.NO.value]
     assert len(detector.calls) == 1
     assert report.fsns[0].metrics["images_ocr_processed"] == 1
-    assert report.fsns[0].metrics["cache_hits"] == 0
+    assert report.fsns[0].metrics["cache_hits"] == 1
     assert report.fsns[1].metrics["images_ocr_processed"] == 0
-    assert report.fsns[1].metrics["cache_hits"] == 1
+    assert report.fsns[1].metrics["cache_hits"] == 2
     assert [item.status for item in store.list_image_states(fsns[0])] == [
         "OCR_NEGATIVE",
-        "DUPLICATE_BYTES",
+        "OCR_CACHE_HIT",
     ]
     assert [item.status for item in store.list_image_states(fsns[1])] == [
         "OCR_CACHE_HIT",
-        "DUPLICATE_BYTES",
+        "OCR_CACHE_HIT",
     ]
+
+
+@pytest.mark.asyncio
+async def test_complete_moderate_miss_escalates_to_distinct_high_resolution_bytes(
+    store: StateStore,
+) -> None:
+    store.seed_jobs([FSN])
+    fetcher = FakeImageFetcher([b"moderate-832-miss", b"high-1600-positive"])
+    detector = FakeDetector([False, True])
+
+    result = (
+        await _pipeline(
+            store,
+            fetcher=fetcher,
+            detector=detector,
+            config=_config(high_image_size=1600),
+        ).run([FSN], max_attempts=1)
+    ).fsns[0]
+
+    assert result.status == JobStatus.YES.value
+    assert len(fetcher.calls) == 2
+    assert "/image/832/832/" in fetcher.calls[0].normalized_url
+    assert "/image/1600/1600/" in fetcher.calls[1].normalized_url
+    assert [call[0] for call in detector.calls] == [
+        b"moderate-832-miss",
+        b"high-1600-positive",
+    ]
+    assert result.metrics["high_resolution_fetches"] == 1
+    assert result.metrics["images_ocr_processed"] == 2
+
+
+@pytest.mark.asyncio
+async def test_identical_moderate_bytes_do_not_skip_distinct_high_resolution_asset(
+    store: StateStore,
+) -> None:
+    store.seed_jobs([FSN])
+    extractor = FakeGalleryExtractor(
+        factory=lambda page: _gallery(page.active_fsn, accepted_indices=(0, 1))
+    )
+    fetcher = FakeImageFetcher(
+        [
+            b"same-moderate-bytes",
+            b"first-high-negative",
+            b"same-moderate-bytes",
+            b"second-high-positive",
+        ]
+    )
+    detector = FakeDetector([False, False, True])
+
+    result = (
+        await _pipeline(
+            store,
+            fetcher=fetcher,
+            detector=detector,
+            extractor=extractor,
+            config=_config(high_image_size=1600),
+        ).run([FSN], max_attempts=1)
+    ).fsns[0]
+
+    assert result.status == JobStatus.YES.value
+    assert len(fetcher.calls) == 4
+    assert [call[0] for call in detector.calls] == [
+        b"same-moderate-bytes",
+        b"first-high-negative",
+        b"second-high-positive",
+    ]
+    assert result.metrics["cache_hits"] == 1
+
+
+@pytest.mark.asyncio
+async def test_non_larger_negative_recheck_can_never_become_no(store: StateStore) -> None:
+    store.seed_jobs([FSN])
+    low_only = replace(
+        _media(FSN, 0),
+        original_url="https://rukminim1.flixcart.com/not-resizable/image.jpeg",
+        normalized_url="https://rukminim1.flixcart.com/not-resizable/image.jpeg",
+    )
+    extractor = FakeGalleryExtractor(
+        factory=lambda page: replace(_gallery(page.active_fsn), accepted=(low_only,))
+    )
+    detector = FakeDetector([False])
+
+    result = (
+        await _pipeline(
+            store,
+            detector=detector,
+            extractor=extractor,
+            config=_config(high_image_size=1600),
+        ).run([FSN], max_attempts=1)
+    ).fsns[0]
+
+    assert result.status != JobStatus.NO.value
+    assert result.error_code == ErrorCode.PARTIAL_GALLERY.value
+
+
+@pytest.mark.asyncio
+async def test_failed_high_resolution_recheck_can_never_become_no(store: StateStore) -> None:
+    store.seed_jobs([FSN])
+    failure = PipelineError(
+        ErrorCode.IMAGE_DOWNLOAD_TIMEOUT,
+        "injected high-resolution timeout",
+        stage=Stage.IMAGE_DOWNLOAD,
+        retryable=True,
+        image_index=0,
+    )
+    fetcher = FakeImageFetcher([b"moderate-negative", failure])
+    detector = FakeDetector([False])
+
+    result = (
+        await _pipeline(
+            store,
+            fetcher=fetcher,
+            detector=detector,
+            config=_config(high_image_size=1600),
+        ).run([FSN], max_attempts=1)
+    ).fsns[0]
+
+    assert result.status == JobStatus.RETRYABLE_ERROR.value
+    assert result.error_code == ErrorCode.IMAGE_DOWNLOAD_TIMEOUT.value
+    assert result.definitive is False
 
 
 @pytest.mark.asyncio
@@ -574,6 +726,117 @@ async def test_retryable_failure_is_retried_then_committed_once_successful(
     assert persisted is not None
     assert persisted.status is JobStatus.NO
     assert persisted.attempts == 2
+
+
+@pytest.mark.parametrize("code", [ErrorCode.PAGE_TIMEOUT, ErrorCode.HTTP_5XX])
+@pytest.mark.asyncio
+async def test_request_transport_failure_uses_browser_capture_as_the_page_source(
+    store: StateStore, code: ErrorCode
+) -> None:
+    store.seed_jobs([FSN])
+    client = FakePageClient(
+        [
+            PipelineError(
+                code,
+                "injected request transport failure",
+                stage=Stage.PAGE_FETCH,
+                retryable=True,
+            )
+        ]
+    )
+    capture = FakeBrowserCapture(
+        snapshot=_snapshot(FSN),
+        rendered_html='<section data-primary-gallery="true"></section>',
+        network_json=({"browser": "evidence"},),
+    )
+    browser = FakeBrowserFallback(capture)
+    extractor = FakeGalleryExtractor(factory=lambda page: _gallery(page.active_fsn))
+
+    result = (
+        await _pipeline(
+            store,
+            client=client,
+            browser=browser,
+            extractor=extractor,
+        ).run([FSN], max_attempts=1)
+    ).fsns[0]
+
+    assert result.status == JobStatus.NO.value
+    assert client.calls == [FSN]
+    assert browser.calls == [FSN]
+    assert result.metrics["browser_fallback"] is True
+    assert "browser" in result.metrics["stage_seconds"]
+    assert extractor.calls == [
+        (
+            FSN,
+            {
+                "network_json": capture.network_json,
+                "rendered_html": capture.rendered_html,
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize("code", [ErrorCode.HTTP_403, ErrorCode.HTTP_429])
+@pytest.mark.asyncio
+async def test_access_control_failures_never_invoke_browser_fallback(
+    store: StateStore, code: ErrorCode
+) -> None:
+    store.seed_jobs([FSN])
+    failure = PipelineError(
+        code,
+        "injected access-control response",
+        stage=Stage.PAGE_FETCH,
+        retryable=True,
+    )
+    browser = FakeBrowserFallback(
+        FakeBrowserCapture(snapshot=_snapshot(FSN), rendered_html="", network_json=())
+    )
+
+    result = (
+        await _pipeline(
+            store,
+            client=FakePageClient([failure]),
+            browser=browser,
+        ).run([FSN], max_attempts=1)
+    ).fsns[0]
+
+    assert result.status == JobStatus.RETRYABLE_ERROR.value
+    assert result.error_code == code.value
+    assert browser.calls == []
+    assert result.metrics["browser_fallback"] is False
+
+
+@pytest.mark.asyncio
+async def test_failed_browser_launch_is_still_recorded_as_an_attempt(store: StateStore) -> None:
+    store.seed_jobs([FSN])
+    page_timeout = PipelineError(
+        ErrorCode.PAGE_TIMEOUT,
+        "injected request timeout",
+        stage=Stage.PAGE_FETCH,
+        retryable=True,
+    )
+    browser_crash = PipelineError(
+        ErrorCode.BROWSER_CRASH,
+        "injected browser crash",
+        stage=Stage.BROWSER,
+        retryable=True,
+    )
+    browser = FakeBrowserFallback(browser_crash)
+
+    result = (
+        await _pipeline(
+            store,
+            client=FakePageClient([page_timeout]),
+            browser=browser,
+        ).run([FSN], max_attempts=1)
+    ).fsns[0]
+
+    assert result.status == JobStatus.RETRYABLE_ERROR.value
+    assert result.error_code == ErrorCode.BROWSER_CRASH.value
+    assert browser.calls == [FSN]
+    assert result.metrics["browser_fallback"] is True
+    assert "browser" in result.metrics["stage_seconds"]
 
 
 @pytest.mark.asyncio

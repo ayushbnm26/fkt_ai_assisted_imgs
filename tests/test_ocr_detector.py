@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 
@@ -31,6 +33,7 @@ class SequenceRunner:
     texts: list[str]
     confidences: list[float | None] = field(default_factory=list)
     version: str = "test-tesseract-1"
+    provenance: dict[str, str] = field(default_factory=dict)
     calls: list[tuple[tuple[int, ...], float]] = field(default_factory=list)
 
     def recognize(self, image: np.ndarray, *, timeout_seconds: float) -> OCRInvocation:
@@ -50,6 +53,18 @@ class TimeoutRunner:
 
     def recognize(self, image: np.ndarray, *, timeout_seconds: float) -> OCRInvocation:
         raise RuntimeError("Tesseract process timeout")
+
+
+class SlowEmptyRunner:
+    version = "slow-empty-runner-1"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def recognize(self, image: np.ndarray, *, timeout_seconds: float) -> OCRInvocation:
+        self.calls += 1
+        time.sleep(0.02)
+        return OCRInvocation(text="", confidence=None)
 
 
 def white_image(width: int = 1000, height: int = 1000) -> np.ndarray:
@@ -72,6 +87,17 @@ def test_normalization_handles_observed_confusions_and_punctuation(raw: str, exp
     assert similarity_score(raw) == 100.0
 
 
+@pytest.mark.parametrize("raw", ["AI ass isted", "AI assis ted", "AIas sisted"])
+def test_split_assisted_tokens_are_bounded_to_the_ai_anchor(raw: str) -> None:
+    result = OCRDetector(runner=SequenceRunner([raw])).detect(white_image())
+
+    assert result.detected is True
+    assert result.best_evidence is not None
+    assert result.best_evidence.phrase_anchor_present is True
+    assert result.best_evidence.similarity_score == 100.0
+    assert len(result.attempts) == 1
+
+
 @pytest.mark.parametrize(
     "unrelated_text",
     [
@@ -81,6 +107,7 @@ def test_normalization_handles_observed_confusions_and_punctuation(raw: str, exp
         "brain assisted",
         "AI unassisted",
         "assisted by artificial intelligence",
+        "XAIassisted",
     ],
 )
 def test_assisted_without_ai_phrase_anchor_is_never_positive(unrelated_text: str) -> None:
@@ -92,6 +119,14 @@ def test_assisted_without_ai_phrase_anchor_is_never_positive(unrelated_text: str
     assert result.decision_reason == "all_lower_right_attempts_completed_without_phrase"
     assert len(result.attempts) == len(DEFAULT_ROIS) * len(PREPROCESSING_VARIANTS)
     assert all(not attempt.phrase_anchor_present for attempt in result.attempts)
+
+
+def test_unrelated_ai_anchor_cannot_authorize_target_letters_inside_another_word() -> None:
+    result = OCRDetector(runner=SequenceRunner(["AI system XAIassisted"])).detect(white_image())
+
+    assert result.detected is False
+    assert result.decision_reason == "all_lower_right_attempts_completed_without_phrase"
+    assert all(attempt.similarity_score < 90 for attempt in result.attempts)
 
 
 def test_punctuation_phrase_is_positive_and_stops_after_first_attempt() -> None:
@@ -125,7 +160,7 @@ def test_detector_passes_configured_hard_timeout_to_every_invocation() -> None:
     result = OCRDetector(config, runner=runner).detect(white_image())
 
     assert result.detected is False
-    assert len(runner.calls) == 9
+    assert len(runner.calls) == len(DEFAULT_ROIS) * len(PREPROCESSING_VARIANTS)
     assert {timeout for _, timeout in runner.calls} == {1.75}
 
 
@@ -141,16 +176,31 @@ def test_timeout_is_typed_unresolved_failure_not_negative_result() -> None:
     assert raised.value.image_index == 4
 
 
+def test_aggregate_image_budget_stops_variant_fanout_as_typed_timeout() -> None:
+    runner = SlowEmptyRunner()
+    detector = OCRDetector(
+        AppConfig(ocr_timeout_seconds=1.0, ocr_image_budget_seconds=0.01),
+        runner=runner,
+    )
+
+    with pytest.raises(OCRTimeoutError, match="aggregate budget") as raised:
+        detector.detect(white_image(), image_index=9)
+
+    assert runner.calls <= 1
+    assert raised.value.image_index == 9
+
+
 def test_borderline_candidate_requires_higher_resolution_confirmation() -> None:
-    # Nine base variants see a merely borderline phrase; the first higher-scale
+    # Every base variant sees a merely borderline phrase; the first higher-scale
     # confirmation then returns a clear phrase.
-    runner = SequenceRunner(["AI assist"] * 9 + ["Al assisted"])
+    base_attempts = len(DEFAULT_ROIS) * len(PREPROCESSING_VARIANTS)
+    runner = SequenceRunner(["AI assist"] * base_attempts + ["Al assisted"])
     result = OCRDetector(runner=runner).detect(white_image())
 
     assert result.detected is True
     assert result.borderline_rechecked is True
     assert result.decision_reason == "borderline_confirmed_at_higher_resolution"
-    assert len(result.attempts) == 10
+    assert len(result.attempts) == base_attempts + 1
     assert result.attempts[-1].confirmation_attempt is True
     assert result.attempts[-1].preprocessing_variant.startswith("high_resolution_")
 
@@ -162,7 +212,27 @@ def test_repeated_weak_borderline_is_not_accepted_as_two_weak_matches() -> None:
     assert result.detected is False
     assert result.borderline_rechecked is True
     assert result.decision_reason == "borderline_not_independently_confirmed"
-    assert len(result.attempts) == 12
+    assert len(result.attempts) == (
+        len(DEFAULT_ROIS) * len(PREPROCESSING_VARIANTS) + len(PREPROCESSING_VARIANTS)
+    )
+
+
+def test_supplied_high_resolution_gets_full_pass_after_complete_moderate_miss() -> None:
+    base_attempts = len(DEFAULT_ROIS) * len(PREPROCESSING_VARIANTS)
+    runner = SequenceRunner([""] * base_attempts + ["Al assisted"])
+
+    result = OCRDetector(runner=runner).detect(
+        white_image(832, 832),
+        high_resolution_image=white_image(1600, 1600),
+    )
+
+    assert result.detected is True
+    assert result.decision_reason == "high_resolution_phrase_after_moderate_miss"
+    assert len(result.attempts) == base_attempts + 1
+    assert result.attempts[-1].confirmation_attempt is True
+    assert result.attempts[-1].preprocessing_variant == "high_resolution_grayscale_upscaled"
+    assert result.attempts[-1].source_width == 1600
+    assert result.attempts[-1].source_height == 1600
 
 
 def test_fingerprint_changes_when_semantic_ocr_configuration_changes() -> None:
@@ -173,6 +243,15 @@ def test_fingerprint_changes_when_semantic_ocr_configuration_changes() -> None:
     )
 
     assert len(first.fingerprint) == 64
+    assert first.fingerprint != changed.fingerprint
+
+
+def test_fingerprint_changes_when_ocr_runtime_provenance_changes() -> None:
+    first = OCRDetector(runner=SequenceRunner([""], provenance={"eng_traineddata_sha256": "first"}))
+    changed = OCRDetector(
+        runner=SequenceRunner([""], provenance={"eng_traineddata_sha256": "changed"})
+    )
+
     assert first.fingerprint != changed.fingerprint
 
 
@@ -215,13 +294,39 @@ def test_supplied_local_webp_is_a_real_positive() -> None:
 
 
 @pytest.mark.slow
+def test_supplied_positive_recovers_from_832px_miss_with_high_resolution_source() -> None:
+    executable = _installed_tesseract()
+    original = cv2.imread(str(POSITIVE_SAMPLE), cv2.IMREAD_COLOR)
+    assert original is not None
+    scale = 832 / max(original.shape[:2])
+    moderate = cv2.resize(original, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    detector = OCRDetector(tesseract_path=executable)
+
+    moderate_result = detector.detect(moderate, image_index=6)
+    recovered = detector.detect(
+        moderate,
+        image_index=6,
+        high_resolution_image=original,
+    )
+
+    assert moderate_result.detected is False
+    assert recovered.detected is True
+    assert recovered.decision_reason == "high_resolution_phrase_after_moderate_miss"
+    assert recovered.best_evidence is not None
+    assert recovered.best_evidence.confirmation_attempt is True
+    assert recovered.best_evidence.source_width == original.shape[1]
+    assert recovered.best_evidence.source_height == original.shape[0]
+    assert recovered.best_evidence.normalized_text == "aiassisted"
+
+
+@pytest.mark.slow
 def test_synthetic_blank_image_is_a_real_tesseract_negative() -> None:
     executable = _installed_tesseract()
     result = OCRDetector(tesseract_path=executable).detect(white_image(800, 800))
 
     assert result.detected is False
     assert result.decision_reason == "all_lower_right_attempts_completed_without_phrase"
-    assert len(result.attempts) == 9
+    assert len(result.attempts) == len(DEFAULT_ROIS) * len(PREPROCESSING_VARIANTS)
     # PSM 7 may hallucinate tiny tokens (for example ``Be``) on a featureless
     # line; the conservative phrase anchor must still reject every attempt.
     assert all(not attempt.phrase_anchor_present for attempt in result.attempts)

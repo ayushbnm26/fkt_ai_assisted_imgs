@@ -1,9 +1,8 @@
-"""Validated atomic Excel projections of the canonical SQLite state.
+"""Validated, atomic three-value business projections of canonical SQLite state.
 
-The official workbook is emitted only when every source row resolves through a
-normalized FSN to a definitive ``YES`` or ``NO`` job.  Otherwise a separately
-named partial workbook and an unresolved report are produced; missing results are
-left blank and can never be mistaken for ``No``.
+The operator workbook is always complete: unresolved technical states project to
+``Can't Confirm`` and never to a blank or ``No``. Diagnostics remain separate
+while every business workbook retains exactly two columns.
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Final
@@ -22,7 +22,9 @@ from uuid import uuid4
 
 from openpyxl import Workbook, load_workbook  # type: ignore[import-untyped]
 
+from .config import resolve_timezone
 from .models import InputDataset
+from .run_lock import ProcessLock
 from .state_store import DEFINITIVE_STATUSES, JobRecord, StateStore
 
 RESULTS_SHEET: Final[str] = "Results"
@@ -31,7 +33,12 @@ RESULT_HEADERS: Final[tuple[str, str]] = (
     "AI Assisted Image Present?",
 )
 OFFICIAL_FILENAME: Final[str] = "ai_assisted_results.xlsx"
+# Kept so upgrades can retire obsolete pre-v2 output safely.
 PARTIAL_FILENAME: Final[str] = "ai_assisted_results_partial.xlsx"
+YES_ONLY_FILENAME: Final[str] = "ai_assisted_yes_only.xlsx"
+NEWLY_DETECTED_FILENAME: Final[str] = "newly_detected_yes.xlsx"
+NO_LONGER_DETECTED_FILENAME: Final[str] = "no_longer_detected_as_yes.xlsx"
+RUN_MANIFEST_FILENAME: Final[str] = "run_manifest.json"
 UNRESOLVED_FILENAME: Final[str] = "unresolved_fsn.xlsx"
 UNRESOLVED_SHEET: Final[str] = "Unresolved"
 UNRESOLVED_HEADERS: Final[tuple[str, ...]] = (
@@ -50,10 +57,18 @@ _TRANSACTION_JOURNAL: Final[str] = f"{_TRANSACTION_PREFIX}transaction.json"
 _TRANSACTION_BACKUP_SUFFIX: Final[str] = ".backup"
 _TRANSACTION_TEMP_SUFFIX: Final[str] = ".journal.tmp"
 _COPY_CHUNK_BYTES: Final[int] = 1024 * 1024
-_OUTPUT_FILENAMES: Final[tuple[str, str, str]] = (
+ALLOWED_RESULTS: Final[frozenset[str]] = frozenset({"Yes", "No", "Can't Confirm"})
+_OUTPUT_FILENAMES: Final[tuple[str, ...]] = (
     OFFICIAL_FILENAME,
     PARTIAL_FILENAME,
+    YES_ONLY_FILENAME,
+    NEWLY_DETECTED_FILENAME,
+    NO_LONGER_DETECTED_FILENAME,
     UNRESOLVED_FILENAME,
+)
+_TRANSACTION_FILENAMES: Final[tuple[str, ...]] = (
+    *_OUTPUT_FILENAMES,
+    RUN_MANIFEST_FILENAME,
 )
 
 
@@ -186,7 +201,7 @@ def _parse_transaction(directory: Path, payload: object) -> tuple[_OutputTransac
         existed = raw_entry.get("existed")
         backup_name = raw_entry.get("backup_name")
         sha256 = raw_entry.get("sha256")
-        if name not in _OUTPUT_FILENAMES or name in seen:
+        if name not in _TRANSACTION_FILENAMES or name in seen:
             raise ExportError("Excel export transaction output name is invalid")
         if not isinstance(existed, bool):
             raise ExportError("Excel export transaction existence flag is invalid")
@@ -200,9 +215,10 @@ def _parse_transaction(directory: Path, payload: object) -> tuple[_OutputTransac
             raise ExportError("Excel export transaction has a backup for a missing output")
         seen.add(name)
         entries.append(_TransactionEntry(name, existed, backup_name, sha256))
-    if seen != set(_OUTPUT_FILENAMES):
+    valid_entry_sets = (set(_OUTPUT_FILENAMES), set(_TRANSACTION_FILENAMES))
+    if seen not in valid_entry_sets:
         raise ExportError("Excel export transaction does not cover every output filename")
-    entries.sort(key=lambda item: _OUTPUT_FILENAMES.index(item.name))
+    entries.sort(key=lambda item: _TRANSACTION_FILENAMES.index(item.name))
     return _OutputTransaction(directory, transaction_id, tuple(entries)), str(phase)
 
 
@@ -310,13 +326,18 @@ def _recover_output_transaction(directory: Path) -> None:
         _cleanup_committed_transaction(transaction)
 
 
-def _begin_output_transaction(directory: Path) -> _OutputTransaction:
+def _begin_output_transaction(
+    directory: Path,
+    *,
+    include_manifest: bool = False,
+) -> _OutputTransaction:
     directory.mkdir(parents=True, exist_ok=True)
     _recover_output_transaction(directory)
     transaction_id = uuid4().hex
     entries: list[_TransactionEntry] = []
     try:
-        for name in _OUTPUT_FILENAMES:
+        output_names = _TRANSACTION_FILENAMES if include_manifest else _OUTPUT_FILENAMES
+        for name in output_names:
             output = directory / name
             if output.exists():
                 backup_name = _transaction_backup_name(transaction_id, name)
@@ -340,8 +361,8 @@ def _begin_output_transaction(directory: Path) -> _OutputTransaction:
 
 
 @contextmanager
-def _output_transaction(directory: Path) -> Iterator[None]:
-    transaction = _begin_output_transaction(directory)
+def _output_transaction(directory: Path, *, include_manifest: bool = False) -> Iterator[None]:
+    transaction = _begin_output_transaction(directory, include_manifest=include_manifest)
     try:
         yield
     except BaseException as original_error:
@@ -381,16 +402,19 @@ class ExportArtifacts:
     definitive: bool
     row_count: int
     unresolved_count: int
-    official_path: Path | None = None
+    official_path: Path
+    yes_only_path: Path
+    newly_detected_path: Path
+    no_longer_detected_path: Path
+    comparison_available: bool = False
     partial_path: Path | None = None
     unresolved_path: Path | None = None
+    run_directory: Path | None = None
+    latest_directory: Path | None = None
 
     @property
     def results_path(self) -> Path:
-        path = self.official_path or self.partial_path
-        if path is None:  # pragma: no cover - protected by exporter construction
-            raise ExportError("No results workbook was produced")
-        return path
+        return self.official_path
 
 
 @dataclass(frozen=True, slots=True)
@@ -420,7 +444,7 @@ def _set_literal_cell(worksheet: Any, row: int, column: int, value: object) -> N
 
 def _write_results_workbook(
     path: Path,
-    rows: Sequence[tuple[str, str | None]],
+    rows: Sequence[tuple[str, str]],
 ) -> None:
     workbook = Workbook()
     worksheet = workbook.active
@@ -429,8 +453,7 @@ def _write_results_workbook(
         _set_literal_cell(worksheet, 1, column, header)
     for output_row, (fsn, result) in enumerate(rows, start=2):
         _set_literal_cell(worksheet, output_row, 1, fsn)
-        if result is not None:
-            _set_literal_cell(worksheet, output_row, 2, result)
+        _set_literal_cell(worksheet, output_row, 2, result)
     worksheet.freeze_panes = "A2"
     worksheet.auto_filter.ref = f"A1:B{max(1, len(rows) + 1)}"
     workbook.save(path)
@@ -469,7 +492,7 @@ def _write_unresolved_workbook(
 
 def validate_results_workbook(
     path: str | Path,
-    expected_rows: Sequence[tuple[str, str | None]],
+    expected_rows: Sequence[tuple[str, str]],
     *,
     definitive: bool,
 ) -> None:
@@ -498,19 +521,26 @@ def validate_results_workbook(
                 f"Results workbook has {worksheet.max_row - 1} data rows, "
                 f"expected {len(expected_rows)}"
             )
-        values = list(worksheet.iter_rows(values_only=True))
+        cell_rows = list(worksheet.iter_rows())
+        values = [tuple(cell.value for cell in row) for row in cell_rows]
         if tuple(values[0]) != RESULT_HEADERS:
             raise OutputValidationError(f"Results workbook headers are {tuple(values[0])!r}")
+        formula_cells = [
+            cell.coordinate for row in cell_rows for cell in row if cell.data_type == "f"
+        ]
+        if formula_cells:
+            raise OutputValidationError(
+                f"Formula cells are forbidden in Results workbooks: {formula_cells[:5]!r}"
+            )
         actual_rows = [
             (
                 "" if row[0] is None else str(row[0]),
-                None if row[1] in (None, "") else str(row[1]),
+                "" if row[1] is None else str(row[1]),
             )
             for row in values[1:]
         ]
         normalized_expected = [
-            (_safe_excel_text(fsn), None if result is None else str(result))
-            for fsn, result in expected_rows
+            (_safe_excel_text(fsn), str(result)) for fsn, result in expected_rows
         ]
         if actual_rows != normalized_expected:
             raise OutputValidationError(
@@ -520,8 +550,8 @@ def validate_results_workbook(
         if definitive:
             if any(result not in {"Yes", "No"} for result in results):
                 raise OutputValidationError("Official results contain a value other than Yes or No")
-        elif any(result not in {None, "Yes", "No"} for result in results):
-            raise OutputValidationError("Partial results contain an invalid value")
+        elif any(result not in ALLOWED_RESULTS for result in results):
+            raise OutputValidationError("Results contain a value outside the three-value contract")
     except OutputValidationError:
         raise
     except (OSError, ValueError, KeyError) as exc:
@@ -613,15 +643,15 @@ def _atomic_write(
 def _project(
     dataset: InputDataset,
     jobs: Mapping[str, JobRecord],
-) -> tuple[list[tuple[str, str | None]], list[_UnresolvedRow]]:
-    results: list[tuple[str, str | None]] = []
+) -> tuple[list[tuple[str, str]], list[_UnresolvedRow]]:
+    results: list[tuple[str, str]] = []
     unresolved: list[_UnresolvedRow] = []
     for row in dataset.rows:
         record = jobs.get(row.normalized_fsn) if row.normalized_fsn else None
         status = record.status.value.upper() if record is not None else None
-        result = status.title() if status in DEFINITIVE_STATUSES else None
+        result = status.title() if status in DEFINITIVE_STATUSES else "Can't Confirm"
         results.append((row.original_fsn, result))
-        if result is None:
+        if result == "Can't Confirm":
             error_code: str | None
             message: str | None
             if row.validation_error is not None:
@@ -659,7 +689,7 @@ def export_results(
     *,
     output_dir: str | Path = "output",
 ) -> ExportArtifacts:
-    """Atomically export official results, or partial results plus errors.
+    """Atomically export the full three-value report and current Yes-only report.
 
     ``dataset`` may be omitted on resume; it is reconstructed from the input
     manifest stored in SQLite.  If both are available their workbook hashes must
@@ -674,56 +704,339 @@ def export_results(
     if dataset is None:
         raise ExportError("Checkpoint database has no bound input manifest")
 
-    destination_dir = Path(output_dir).expanduser().resolve()
-    source_path = dataset.path.expanduser().resolve()
-    output_paths = {
-        destination_dir / OFFICIAL_FILENAME,
-        destination_dir / PARTIAL_FILENAME,
-        destination_dir / UNRESOLVED_FILENAME,
-    }
-    if source_path in output_paths:
-        raise ExportError("Output path collides with the immutable source workbook")
     projected, unresolved = _project(dataset, store.result_map())
-    if not unresolved:
-        official = destination_dir / OFFICIAL_FILENAME
-        with _output_transaction(destination_dir):
-            _atomic_write(
-                official,
-                lambda path: _write_results_workbook(path, projected),
-                lambda path: validate_results_workbook(path, projected, definitive=True),
-            )
-            _remove_output(destination_dir / PARTIAL_FILENAME)
-            _remove_output(destination_dir / UNRESOLVED_FILENAME)
-        return ExportArtifacts(
-            definitive=True,
-            row_count=len(projected),
-            unresolved_count=0,
-            official_path=official,
-        )
+    return _publish_bundle(
+        destination_dir=Path(output_dir).expanduser().resolve(),
+        source_path=dataset.path.expanduser().resolve(),
+        projected=projected,
+        unresolved=unresolved,
+        newly_detected=(),
+        no_longer_detected=(),
+        comparison_available=False,
+    )
 
-    partial = destination_dir / PARTIAL_FILENAME
-    unresolved_path = destination_dir / UNRESOLVED_FILENAME
-    with _output_transaction(destination_dir):
-        # Publish the diagnostic member first and the operator-facing results
-        # workbook last. The journal restores the exact previous output set if
-        # either publication fails or the process dies before commit.
+
+def _publish_bundle(
+    *,
+    destination_dir: Path,
+    source_path: Path,
+    projected: Sequence[tuple[str, str]],
+    unresolved: Sequence[_UnresolvedRow],
+    newly_detected: Sequence[tuple[str, str]],
+    no_longer_detected: Sequence[tuple[str, str]],
+    comparison_available: bool,
+    manifest: Mapping[str, Any] | None = None,
+) -> ExportArtifacts:
+    """Publish one self-consistent workbook generation under a durable journal."""
+
+    paths = {name: destination_dir / name for name in _OUTPUT_FILENAMES}
+    if source_path in set(paths.values()):
+        raise ExportError("Output path collides with the immutable source workbook")
+    yes_only = [item for item in projected if item[1] == "Yes"]
+    definitive = not unresolved
+    with _output_transaction(destination_dir, include_manifest=manifest is not None):
+        if unresolved:
+            _atomic_write(
+                paths[UNRESOLVED_FILENAME],
+                lambda path: _write_unresolved_workbook(path, unresolved),
+                lambda path: _validate_unresolved_workbook(path, unresolved),
+            )
+        else:
+            _remove_output(paths[UNRESOLVED_FILENAME])
+        for filename, rows, only_definitive in (
+            (NEWLY_DETECTED_FILENAME, newly_detected, True),
+            (NO_LONGER_DETECTED_FILENAME, no_longer_detected, False),
+            (YES_ONLY_FILENAME, yes_only, True),
+        ):
+
+            def write_rows(path: Path, values: Sequence[tuple[str, str]] = rows) -> None:
+                _write_results_workbook(path, values)
+
+            def validate_rows(
+                path: Path,
+                values: Sequence[tuple[str, str]] = rows,
+                strict: bool = only_definitive,
+            ) -> None:
+                validate_results_workbook(path, values, definitive=strict)
+
+            _atomic_write(
+                paths[filename],
+                write_rows,
+                validate_rows,
+            )
+        # Publish the full business report last. Its presence marks a complete
+        # workbook generation; rollback restores every previous public member.
         _atomic_write(
-            unresolved_path,
-            lambda path: _write_unresolved_workbook(path, unresolved),
-            lambda path: _validate_unresolved_workbook(path, unresolved),
-        )
-        _atomic_write(
-            partial,
+            paths[OFFICIAL_FILENAME],
             lambda path: _write_results_workbook(path, projected),
-            lambda path: validate_results_workbook(path, projected, definitive=False),
+            lambda path: validate_results_workbook(path, projected, definitive=definitive),
         )
-        _remove_output(destination_dir / OFFICIAL_FILENAME)
+        _remove_output(paths[PARTIAL_FILENAME])
+        if manifest is not None:
+            # The manifest is the publication marker. Writing it last inside
+            # the same rollback journal prevents a successful marker from
+            # describing a partial or older workbook generation.
+            _atomic_json(destination_dir / RUN_MANIFEST_FILENAME, manifest)
     return ExportArtifacts(
-        definitive=False,
+        definitive=definitive,
         row_count=len(projected),
         unresolved_count=len(unresolved),
-        partial_path=partial,
-        unresolved_path=unresolved_path,
+        official_path=paths[OFFICIAL_FILENAME],
+        yes_only_path=paths[YES_ONLY_FILENAME],
+        newly_detected_path=paths[NEWLY_DETECTED_FILENAME],
+        no_longer_detected_path=paths[NO_LONGER_DETECTED_FILENAME],
+        comparison_available=comparison_available,
+        unresolved_path=paths[UNRESOLVED_FILENAME] if unresolved else None,
+    )
+
+
+def _read_business_rows(path: Path) -> list[tuple[str, str]]:
+    workbook = None
+    try:
+        workbook = load_workbook(path, read_only=True, data_only=False, keep_links=False)
+        if workbook.sheetnames != [RESULTS_SHEET]:
+            raise OutputValidationError(f"Unexpected worksheet contract in {path}")
+        worksheet = workbook[RESULTS_SHEET]
+        if worksheet.max_column != 2:
+            raise OutputValidationError(f"Unexpected column count in {path}")
+        values = list(worksheet.iter_rows())
+        if not values or tuple(cell.value for cell in values[0]) != RESULT_HEADERS:
+            raise OutputValidationError(f"Unexpected headers in {path}")
+        rows: list[tuple[str, str]] = []
+        for row in values[1:]:
+            if any(cell.data_type == "f" for cell in row):
+                raise OutputValidationError(f"Formula cell rejected in {path}")
+            fsn = "" if row[0].value is None else str(row[0].value)
+            result = "" if row[1].value is None else str(row[1].value)
+            if result not in ALLOWED_RESULTS:
+                raise OutputValidationError(f"Invalid result value in {path}: {result!r}")
+            rows.append((fsn, result))
+        return rows
+    except OutputValidationError:
+        raise
+    except (OSError, ValueError, KeyError) as exc:
+        raise OutputValidationError(f"Unable to read previous workbook {path}: {exc}") from exc
+    finally:
+        if workbook is not None:
+            workbook.close()
+
+
+def _previous_successful_run(runs_root: Path, current_name: str) -> tuple[Path, set[str]] | None:
+    if not runs_root.exists():
+        return None
+    candidates = sorted(
+        (
+            item
+            for item in runs_root.iterdir()
+            if item.is_dir()
+            and item.name < current_name
+            and re.fullmatch(r"\d{8}T\d{6}[+-]\d{4}", item.name) is not None
+        ),
+        key=lambda item: item.name,
+        reverse=True,
+    )
+    for directory in candidates:
+        manifest_path = directory / RUN_MANIFEST_FILENAME
+        results_path = directory / OFFICIAL_FILENAME
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest.get("publication_status") != "successful":
+                continue
+            rows = _read_business_rows(results_path)
+        except (OSError, json.JSONDecodeError, OutputValidationError):
+            continue
+        return directory, {fsn.strip().upper() for fsn, value in rows if value == "Yes"}
+    return None
+
+
+def _successful_manifest_timestamp(path: Path) -> str | None:
+    """Return a strictly validated successful publication timestamp."""
+
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(manifest, dict):
+        return None
+    timestamp = manifest.get("run_timestamp")
+    if (
+        manifest.get("publication_status") != "successful"
+        or not isinstance(timestamp, str)
+        or re.fullmatch(r"\d{8}T\d{6}[+-]\d{4}", timestamp) is None
+    ):
+        return None
+    return timestamp
+
+
+def _has_later_successful_publication(
+    runs_root: Path,
+    latest_dir: Path,
+    current_name: str,
+) -> bool:
+    """Protect stable aliases from being rolled back by an old-day retry."""
+
+    if runs_root.exists():
+        for directory in runs_root.iterdir():
+            if (
+                directory.is_dir()
+                and directory.name > current_name
+                and re.fullmatch(r"\d{8}T\d{6}[+-]\d{4}", directory.name) is not None
+                and _successful_manifest_timestamp(directory / RUN_MANIFEST_FILENAME)
+                == directory.name
+            ):
+                return True
+    latest_timestamp = _successful_manifest_timestamp(latest_dir / RUN_MANIFEST_FILENAME)
+    return latest_timestamp is not None and latest_timestamp > current_name
+
+
+def _comparison_rows(
+    dataset: InputDataset,
+    projected: Sequence[tuple[str, str]],
+    previous_yes: set[str],
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    current_by_fsn: dict[str, tuple[str, str]] = {}
+    for row, (_, result) in zip(dataset.rows, projected, strict=True):
+        if row.normalized_fsn is not None:
+            current_by_fsn.setdefault(row.normalized_fsn, (row.original_fsn, result))
+    newly = [
+        value
+        for fsn, value in current_by_fsn.items()
+        if value[1] == "Yes" and fsn not in previous_yes
+    ]
+    no_longer = [
+        value for fsn, value in current_by_fsn.items() if fsn in previous_yes and value[1] != "Yes"
+    ]
+    return newly, no_longer
+
+
+def _atomic_json(path: Path, value: Mapping[str, Any]) -> None:
+    encoded = (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="w+b", prefix=f".{path.name}.", suffix=".tmp", dir=path.parent, delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    except OSError as exc:
+        raise ExportError(f"Atomic JSON publication failed for {path}: {exc}") from exc
+    finally:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
+
+
+def ist_run_timestamp(timezone: str = "Asia/Kolkata") -> str:
+    """Return a Windows-safe, sortable local run timestamp."""
+
+    return datetime.now(resolve_timezone(timezone)).strftime("%Y%m%dT%H%M%S%z")
+
+
+def export_daily_results(
+    store: StateStore,
+    dataset: InputDataset | None = None,
+    *,
+    output_root: str | Path = "output",
+    run_timestamp: str | None = None,
+    timezone: str = "Asia/Kolkata",
+) -> ExportArtifacts:
+    """Publish a timestamp-stable dated bundle and safely refresh newer latest aliases."""
+
+    bound = store.get_bound_input()
+    if dataset is None:
+        dataset = bound
+    elif bound is not None and bound.workbook_sha256 != dataset.workbook_sha256:
+        raise ExportError("Dataset does not match the checkpoint input fingerprint")
+    if dataset is None:
+        raise ExportError("Checkpoint database has no bound input manifest")
+    timestamp = run_timestamp or ist_run_timestamp(timezone)
+    if re.fullmatch(r"\d{8}T\d{6}[+-]\d{4}", timestamp) is None:
+        raise ExportError("run_timestamp must be YYYYMMDDTHHMMSS+HHMM")
+    root = Path(output_root).expanduser().resolve()
+    # Daily checkpoints have distinct locks, but all of them share the same
+    # comparison history and stable latest aliases. Serialize that smaller
+    # publication boundary so an older retry cannot race a newer run and win.
+    with ProcessLock(root / ".daily-publication"):
+        return _export_daily_results_locked(store, dataset, root, timestamp, timezone)
+
+
+def _export_daily_results_locked(
+    store: StateStore,
+    dataset: InputDataset,
+    root: Path,
+    timestamp: str,
+    timezone: str,
+) -> ExportArtifacts:
+    """Publish while the output-root generation lock is held."""
+
+    runs_root = root / "runs"
+    run_dir = runs_root / timestamp
+    latest_dir = root / "latest"
+    projected, unresolved = _project(dataset, store.result_map())
+    previous = _previous_successful_run(runs_root, timestamp)
+    comparison_available = previous is not None
+    previous_yes = set() if previous is None else previous[1]
+    newly, no_longer = (
+        _comparison_rows(dataset, projected, previous_yes) if comparison_available else ([], [])
+    )
+    counts = {value: sum(result == value for _, result in projected) for value in ALLOWED_RESULTS}
+    update_latest = not _has_later_successful_publication(runs_root, latest_dir, timestamp)
+    manifest = {
+        "publication_status": "successful",
+        "run_timestamp": timestamp,
+        "timezone": timezone,
+        "input_workbook_sha256": dataset.workbook_sha256,
+        "previous_successful_run": None if previous is None else previous[0].name,
+        "comparison_available": comparison_available,
+        "comparison_note": (
+            None
+            if comparison_available
+            else "No previous successful daily run was available for comparison."
+        ),
+        "row_count": len(projected),
+        "result_counts": counts,
+        "newly_detected_count": len(newly),
+        "no_longer_detected_count": len(no_longer),
+        "latest_alias_updated": update_latest,
+    }
+    run_artifacts = _publish_bundle(
+        destination_dir=run_dir,
+        source_path=dataset.path.expanduser().resolve(),
+        projected=projected,
+        unresolved=unresolved,
+        newly_detected=newly,
+        no_longer_detected=no_longer,
+        comparison_available=comparison_available,
+        manifest=manifest,
+    )
+    if update_latest:
+        _publish_bundle(
+            destination_dir=latest_dir,
+            source_path=dataset.path.expanduser().resolve(),
+            projected=projected,
+            unresolved=unresolved,
+            newly_detected=newly,
+            no_longer_detected=no_longer,
+            comparison_available=comparison_available,
+            manifest=manifest,
+        )
+    return ExportArtifacts(
+        definitive=run_artifacts.definitive,
+        row_count=run_artifacts.row_count,
+        unresolved_count=run_artifacts.unresolved_count,
+        official_path=run_artifacts.official_path,
+        yes_only_path=run_artifacts.yes_only_path,
+        newly_detected_path=run_artifacts.newly_detected_path,
+        no_longer_detected_path=run_artifacts.no_longer_detected_path,
+        comparison_available=comparison_available,
+        unresolved_path=run_artifacts.unresolved_path,
+        run_directory=run_dir,
+        latest_directory=latest_dir if update_latest else None,
     )
 
 
@@ -731,15 +1044,20 @@ export_from_store = export_results
 
 
 __all__ = [
+    "NEWLY_DETECTED_FILENAME",
+    "NO_LONGER_DETECTED_FILENAME",
     "OFFICIAL_FILENAME",
     "PARTIAL_FILENAME",
     "RESULTS_SHEET",
     "RESULT_HEADERS",
     "UNRESOLVED_FILENAME",
+    "YES_ONLY_FILENAME",
     "ExportArtifacts",
     "ExportError",
     "OutputValidationError",
+    "export_daily_results",
     "export_from_store",
     "export_results",
+    "ist_run_timestamp",
     "validate_results_workbook",
 ]

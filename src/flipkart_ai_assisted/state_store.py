@@ -893,6 +893,52 @@ class StateStore:
                 )
             return cursor.rowcount
 
+    def requeue_unresolved(self, fsns: Iterable[str]) -> tuple[str, ...]:
+        """Queue selected unresolved jobs without ever demoting definitive work.
+
+        ``BLOCKED`` and ``TERMINAL_ERROR`` are deliberately eligible here: a
+        controlled second pass may use a fresh HTTP/browser session and more
+        conservative runtime limits after the first pass has exhausted its
+        normal path. Existing attempts and their immutable evidence remain
+        intact. ``IN_PROGRESS`` is not reclaimed implicitly; callers holding the
+        process lock must first use :meth:`reclaim_stale_in_progress` when they
+        know the previous owner is gone.
+
+        The returned tuple preserves the caller's order and contains only jobs
+        that are safely claimable as ``PENDING`` after this transaction.
+        """
+
+        selected = tuple(dict.fromkeys(fsns))
+        if not selected:
+            return ()
+        if any(not isinstance(fsn, str) or not fsn for fsn in selected):
+            raise ValueError("Requeued FSNs must be non-empty strings")
+
+        stamp = _timestamp()
+        with self._transaction() as connection:
+            rows = connection.execute("SELECT fsn, status FROM jobs").fetchall()
+            statuses = {str(row["fsn"]): str(row["status"]) for row in rows}
+            missing = [fsn for fsn in selected if fsn not in statuses]
+            if missing:
+                raise KeyError(f"Unknown FSN(s): {', '.join(missing)}")
+
+            eligible = tuple(
+                fsn
+                for fsn in selected
+                if statuses[fsn] not in DEFINITIVE_STATUSES
+                and statuses[fsn] != JobStatus.IN_PROGRESS.value
+            )
+            connection.executemany(
+                """
+                UPDATE jobs SET status='PENDING', retryable=1,
+                    completed_at=NULL, updated_at=?
+                WHERE fsn=?
+                  AND status NOT IN ('YES', 'NO', 'IN_PROGRESS')
+                """,
+                [(stamp, fsn) for fsn in eligible],
+            )
+        return eligible
+
     def get_job(self, fsn: str) -> JobRecord | None:
         with self._lock:
             self._ensure_open()
@@ -1058,6 +1104,129 @@ class StateStore:
             )
 
     store_cached_ocr = put_ocr_cache
+
+    def import_ocr_cache(self, previous_checkpoint: str | Path) -> int:
+        """Import only exact-byte OCR cache rows from a prior dated checkpoint.
+
+        The source is opened in SQLite read-only/query-only mode and must have
+        the exact supported schema. No source job, attempt, image-state, input,
+        or FSN result table is attached or queried. Existing destination cache
+        entries win via ``INSERT OR IGNORE``.
+        """
+
+        source_path = Path(previous_checkpoint).expanduser().resolve()
+        if source_path == self.path:
+            raise ValueError("Cannot import OCR cache from the active checkpoint")
+        if not source_path.is_file():
+            raise StateStoreError(f"Previous checkpoint does not exist: {source_path}")
+
+        source: sqlite3.Connection | None = None
+        try:
+            source = sqlite3.connect(
+                f"{source_path.as_uri()}?mode=ro",
+                uri=True,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            source.row_factory = sqlite3.Row
+            source.execute("PRAGMA query_only=ON")
+            source.execute("PRAGMA trusted_schema=OFF")
+            schema_row = source.execute(
+                "SELECT value FROM metadata WHERE key='schema_version'"
+            ).fetchone()
+            try:
+                source_schema = None if schema_row is None else int(schema_row[0])
+            except (TypeError, ValueError) as exc:
+                raise StateStoreError(
+                    f"Previous checkpoint has an invalid schema version: {source_path}"
+                ) from exc
+            if source_schema != SCHEMA_VERSION:
+                raise StateStoreError(
+                    "Previous checkpoint schema is incompatible: "
+                    f"{source_schema!r}; expected {SCHEMA_VERSION}"
+                )
+            expected_columns = (
+                "image_sha256",
+                "ocr_fingerprint",
+                "detected",
+                "evidence_json",
+                "elapsed_ms",
+                "created_at",
+                "updated_at",
+            )
+            columns = tuple(
+                str(row["name"])
+                for row in source.execute("PRAGMA table_info(ocr_cache)").fetchall()
+            )
+            if columns != expected_columns:
+                raise StateStoreError(
+                    f"Previous checkpoint OCR cache schema is incompatible: {source_path}"
+                )
+            source_rows = source.execute(
+                """
+                SELECT image_sha256, ocr_fingerprint, detected, evidence_json,
+                       elapsed_ms, created_at, updated_at
+                FROM ocr_cache
+                """
+            ).fetchall()
+        except sqlite3.Error as exc:
+            raise StateStoreError(
+                f"Could not read previous checkpoint OCR cache {source_path}: {exc}"
+            ) from exc
+        finally:
+            if source is not None:
+                source.close()
+
+        imported_rows: list[tuple[object, ...]] = []
+        for row in source_rows:
+            image_key = str(row["image_sha256"]).strip().casefold()
+            fingerprint = str(row["ocr_fingerprint"]).strip()
+            if len(image_key) != 64 or any(
+                character not in "0123456789abcdef" for character in image_key
+            ):
+                raise StateStoreError(
+                    f"Previous checkpoint contains an invalid image SHA-256: {source_path}"
+                )
+            try:
+                detected = int(row["detected"])
+            except (TypeError, ValueError) as exc:
+                raise StateStoreError(
+                    f"Previous checkpoint contains invalid OCR cache data: {source_path}"
+                ) from exc
+            if not fingerprint or detected not in (0, 1):
+                raise StateStoreError(
+                    f"Previous checkpoint contains an invalid OCR cache key: {source_path}"
+                )
+            try:
+                evidence = _json_dump(_json_load(str(row["evidence_json"])))
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                raise StateStoreError(
+                    f"Previous checkpoint contains invalid OCR cache evidence: {source_path}"
+                ) from exc
+            imported_rows.append(
+                (
+                    image_key,
+                    fingerprint,
+                    detected,
+                    evidence,
+                    row["elapsed_ms"],
+                    str(row["created_at"]),
+                    str(row["updated_at"]),
+                )
+            )
+
+        with self._transaction() as connection:
+            before = connection.total_changes
+            connection.executemany(
+                """
+                INSERT OR IGNORE INTO ocr_cache(
+                    image_sha256, ocr_fingerprint, detected, evidence_json,
+                    elapsed_ms, created_at, updated_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?)
+                """,
+                imported_rows,
+            )
+            return connection.total_changes - before
 
     def get_ocr_cache(
         self,

@@ -316,12 +316,19 @@ def test_capture_preserves_raw_response_and_scopes_network_json() -> None:
         "content-type": "text/html; charset=utf-8",
         "x-request-id": "request-1",
     }
-    assert page.navigation_timeout == 15_000
-    assert page.default_timeout == 10_000
-    assert page.goto_arguments == (PRODUCT_URL, "domcontentloaded", 15_000)
+    assert page.navigation_timeout == AppConfig().navigation_timeout_seconds * 1000
+    assert page.default_timeout == AppConfig().gallery_timeout_seconds * 1000
+    assert page.goto_arguments == (
+        PRODUCT_URL,
+        "domcontentloaded",
+        AppConfig().navigation_timeout_seconds * 1000,
+    )
     assert page.wait_arguments is not None
     assert "formationchildrendata" in page.wait_arguments[0]
-    assert page.wait_arguments[1:] == ("attached", 10_000)
+    assert page.wait_arguments[1:] == (
+        "attached",
+        AppConfig().gallery_timeout_seconds * 1000,
+    )
     assert page.close_calls == 1
     assert adapter.start_calls == 1
     assert adapter.close_calls == 1
@@ -555,7 +562,7 @@ def test_browser_json_count_cap_fails_closed_as_partial() -> None:
     assert error.stage is Stage.BROWSER
 
 
-def test_out_of_scope_redirect_and_oversized_main_body_are_rejected() -> None:
+def test_out_of_scope_redirect_and_invalid_main_body_lengths_are_rejected() -> None:
     async def scenario(page: FakePage, config: AppConfig) -> PipelineError:
         fallback = BrowserFallback(config, adapter=FakeAdapter([page]))
         async with fallback:
@@ -575,10 +582,18 @@ def test_out_of_scope_redirect_and_oversized_main_body_are_rejected() -> None:
             AppConfig(max_page_bytes=100),
         )
     )
+    negative_length = asyncio.run(
+        scenario(
+            FakePage(html_response(extra_headers={"content-length": "-1"})),
+            AppConfig(),
+        )
+    )
     assert redirect.code is ErrorCode.REDIRECT_OUT_OF_SCOPE
     assert not redirect.retryable
     assert oversized.code is ErrorCode.PAGE_NOT_FOUND
     assert not oversized.retryable
+    assert negative_length.code is ErrorCode.PAGE_NOT_FOUND
+    assert not negative_length.retryable
 
 
 def test_cleanup_failure_is_mapped_without_masking_a_primary_failure() -> None:
@@ -623,13 +638,18 @@ def test_invalid_and_oversized_scoped_json_are_ignored_under_memory_bound() -> N
             body=b"{}",
             extra_headers={"content-length": "1001"},
         )
+        advertised_negative = FakeResponse(
+            url="https://www.flipkart.com/negative",
+            body=b'{"must_not":"appear"}',
+            extra_headers={"content-length": "-1"},
+        )
         valid = FakeResponse(
             url="https://www.flipkart.com/valid",
             body=b'{"kept":true}',
         )
         page = FakePage(
             html_response(),
-            network_responses=(invalid, advertised_oversized, valid),
+            network_responses=(invalid, advertised_oversized, advertised_negative, valid),
         )
         fallback = BrowserFallback(
             AppConfig(max_page_bytes=1000),

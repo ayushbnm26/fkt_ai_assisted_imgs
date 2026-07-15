@@ -433,14 +433,33 @@ class FlipkartClient:
                                 url=current,
                             )
                         advertised = response.headers.get("content-length")
-                        if advertised and int(advertised) > self.config.max_page_bytes:
-                            raise PipelineError(
-                                ErrorCode.PAGE_NOT_FOUND,
-                                "Product HTML exceeded the configured byte limit",
-                                stage=Stage.PAGE_FETCH,
-                                retryable=False,
-                                url=current,
-                            )
+                        if advertised:
+                            try:
+                                advertised_bytes = int(advertised)
+                            except ValueError as exc:
+                                raise PipelineError(
+                                    ErrorCode.PAGE_NOT_FOUND,
+                                    "Product HTML contained a malformed Content-Length",
+                                    stage=Stage.PAGE_FETCH,
+                                    retryable=False,
+                                    url=current,
+                                ) from exc
+                            if advertised_bytes < 0:
+                                raise PipelineError(
+                                    ErrorCode.PAGE_NOT_FOUND,
+                                    "Product HTML contained a negative Content-Length",
+                                    stage=Stage.PAGE_FETCH,
+                                    retryable=False,
+                                    url=current,
+                                )
+                            if advertised_bytes > self.config.max_page_bytes:
+                                raise PipelineError(
+                                    ErrorCode.PAGE_NOT_FOUND,
+                                    "Product HTML exceeded the configured byte limit",
+                                    stage=Stage.PAGE_FETCH,
+                                    retryable=False,
+                                    url=current,
+                                )
                         body = bytearray()
                         async for chunk in response.aiter_bytes():
                             body.extend(chunk)

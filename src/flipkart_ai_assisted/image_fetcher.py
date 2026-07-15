@@ -156,7 +156,10 @@ class ImageFetcher:
             timeout=timeout,
             trust_env=False,
             follow_redirects=False,
-            headers={"User-Agent": config.user_agent, "Accept": "image/avif,image/webp,image/*"},
+            # The decoder intentionally supports only JPEG, PNG, and WebP. Do
+            # not negotiate AVIF and then turn a server-selected format into an
+            # avoidable unresolved result.
+            headers={"User-Agent": config.user_agent, "Accept": "image/webp,image/png,image/jpeg"},
             limits=httpx.Limits(
                 max_connections=config.image_concurrency,
                 max_keepalive_connections=config.image_concurrency,
@@ -266,15 +269,36 @@ class ImageFetcher:
                                 image_index=media.gallery_index,
                             )
                         advertised = response.headers.get("content-length")
-                        if advertised and int(advertised) > self.config.max_image_bytes:
-                            raise PipelineError(
-                                ErrorCode.IMAGE_TOO_LARGE,
-                                "Advertised image body exceeds the byte limit",
-                                stage=Stage.IMAGE_DOWNLOAD,
-                                retryable=False,
-                                url=current_url,
-                                image_index=media.gallery_index,
-                            )
+                        if advertised:
+                            try:
+                                advertised_bytes = int(advertised)
+                            except ValueError as exc:
+                                raise PipelineError(
+                                    ErrorCode.INVALID_IMAGE_CONTENT,
+                                    "Image response contained a malformed Content-Length",
+                                    stage=Stage.IMAGE_DOWNLOAD,
+                                    retryable=False,
+                                    url=current_url,
+                                    image_index=media.gallery_index,
+                                ) from exc
+                            if advertised_bytes < 0:
+                                raise PipelineError(
+                                    ErrorCode.INVALID_IMAGE_CONTENT,
+                                    "Image response contained a negative Content-Length",
+                                    stage=Stage.IMAGE_DOWNLOAD,
+                                    retryable=False,
+                                    url=current_url,
+                                    image_index=media.gallery_index,
+                                )
+                            if advertised_bytes > self.config.max_image_bytes:
+                                raise PipelineError(
+                                    ErrorCode.IMAGE_TOO_LARGE,
+                                    "Advertised image body exceeds the byte limit",
+                                    stage=Stage.IMAGE_DOWNLOAD,
+                                    retryable=False,
+                                    url=current_url,
+                                    image_index=media.gallery_index,
+                                )
                         body = bytearray()
                         async for chunk in response.aiter_bytes():
                             body.extend(chunk)

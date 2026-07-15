@@ -18,11 +18,13 @@ import hashlib
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import subprocess
 import time
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -36,7 +38,7 @@ from .config import AppConfig
 from .models import ErrorCode, PipelineError, Stage
 
 TARGET_TEXT = "AI assisted"
-DETECTOR_VERSION = "2.0.0"
+DETECTOR_VERSION = "2.3.0"
 PREPROCESSING_VERSION = "notebook-roi-v1"
 TESSERACT_CONFIG = "--oem 3 --psm 7"
 PREPROCESSING_VARIANTS = ("grayscale_upscaled", "clahe", "otsu")
@@ -259,6 +261,59 @@ def discover_tesseract(executable: str | os.PathLike[str] | None = None) -> Path
     )
 
 
+def _file_sha256(path: Path) -> str | None:
+    """Hash a small runtime dependency when it is readable.
+
+    Fingerprint enrichment must never make an otherwise usable OCR installation
+    fail merely because provenance metadata is inaccessible.  The detector
+    version still invalidates semantic code changes when a hash is unavailable.
+    """
+
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            while chunk := handle.read(1024 * 1024):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _traineddata_candidates(executable: Path, list_languages_output: str) -> tuple[Path, ...]:
+    """Locate the effective English traineddata through documented runtime hints."""
+
+    directories: list[Path] = []
+    prefix = os.environ.get("TESSDATA_PREFIX")
+    if prefix:
+        configured = Path(prefix).expanduser()
+        directories.extend((configured, configured / "tessdata"))
+
+    marker = "List of available languages in "
+    for line in list_languages_output.splitlines():
+        if marker not in line:
+            continue
+        location = line.split(marker, 1)[1].strip()
+        if " (" in location:
+            location = location.rsplit(" (", 1)[0]
+        location = location.strip().strip('"').strip("'")
+        if location:
+            directories.append(Path(location))
+
+    # This is the standard Windows layout and a useful portable fallback for
+    # self-contained installations.
+    directories.append(executable.parent / "tessdata")
+
+    candidates: list[Path] = []
+    seen: set[str] = set()
+    for directory in directories:
+        candidate = directory / "eng.traineddata"
+        key = os.path.normcase(str(candidate.resolve(strict=False)))
+        if key not in seen:
+            seen.add(key)
+            candidates.append(candidate)
+    return tuple(candidates)
+
+
 class TesseractRunner:
     """Pytesseract adapter returning text plus token confidence in one call."""
 
@@ -286,12 +341,56 @@ class TesseractRunner:
             version_line = output.splitlines()[0].strip()
             version_match = re.fullmatch(r"tesseract\s+v?(.+)", version_line, re.I)
             self._version = version_match.group(1) if version_match else version_line
+            self._version_output_sha256 = hashlib.sha256(
+                output.encode("utf-8", errors="replace")
+            ).hexdigest()
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
             raise OCRProcessingError(f"Could not query Tesseract version: {exc}") from exc
+
+        list_languages_output = ""
+        try:
+            completed = subprocess.run(
+                [str(self.executable), "--list-langs"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5.0,
+                check=False,
+                creationflags=creation_flags,
+            )
+            list_languages_output = (completed.stdout or "") + (completed.stderr or "")
+        except (OSError, subprocess.TimeoutExpired):
+            # OCR invocation remains the authority on whether language data is
+            # usable; missing optional provenance must not fabricate a failure.
+            pass
+
+        traineddata_hash: str | None = None
+        for candidate in _traineddata_candidates(self.executable, list_languages_output):
+            if candidate.is_file():
+                traineddata_hash = _file_sha256(candidate)
+                if traineddata_hash is not None:
+                    break
+        self._provenance = {
+            "executable_sha256": _file_sha256(self.executable) or "unavailable",
+            "version_output_sha256": self._version_output_sha256,
+            "eng_traineddata_sha256": traineddata_hash or "unavailable",
+            "languages_output_sha256": (
+                hashlib.sha256(list_languages_output.encode("utf-8")).hexdigest()
+                if list_languages_output
+                else "unavailable"
+            ),
+        }
 
     @property
     def version(self) -> str:
         return self._version
+
+    @property
+    def provenance(self) -> dict[str, str]:
+        """Return immutable-by-copy runtime identities used for cache invalidation."""
+
+        return dict(self._provenance)
 
     def recognize(self, image: np.ndarray[Any, Any], *, timeout_seconds: float) -> OCRInvocation:
         try:
@@ -430,22 +529,28 @@ def _normalized_tokens(text: str) -> tuple[str, ...]:
 def _anchored_phrase_candidates(text: str) -> tuple[str, ...]:
     tokens = _normalized_tokens(text)
     candidates: list[str] = []
+
+    def add_suffix_windows(prefix: str, start: int, *, max_pieces: int = 3) -> None:
+        """Join only adjacent assisted-like fragments after a proven AI anchor."""
+
+        if start >= len(tokens) or not tokens[start].startswith(("a", "s")):
+            return
+        for pieces in range(1, min(max_pieces, len(tokens) - start) + 1):
+            candidates.append(prefix + "".join(tokens[start : start + pieces]))
+
     for index, token in enumerate(tokens):
         # Normalization turns Al, A1, A| and A! into the intended "ai".
-        if token == "ai" and index + 1 < len(tokens) and tokens[index + 1].startswith(("a", "s")):
-            candidates.append(token + tokens[index + 1])
+        if token == "ai":
+            add_suffix_windows("ai", index + 1)
         # Tesseract sometimes separates a dotted A.I. into two tokens.
-        if (
-            token == "a"
-            and index + 2 < len(tokens)
-            and tokens[index + 1] == "i"
-            and tokens[index + 2].startswith(("a", "s"))
-        ):
-            candidates.append("ai" + tokens[index + 2])
+        if token == "a" and index + 1 < len(tokens) and tokens[index + 1] == "i":
+            add_suffix_windows("ai", index + 2)
         # It also commonly merges the two watermark words.  Requiring the
-        # suffix to start like "assisted" rejects merged unrelated "aim...".
+        # suffix to start like "assisted" rejects merged unrelated "aim...";
+        # bounded following windows recover readings such as ``AIas sisted``.
         if token.startswith("ai") and len(token) > 3 and token[2] in {"a", "s"}:
             candidates.append(token)
+            add_suffix_windows(token, index + 1)
     return tuple(dict.fromkeys(candidates))
 
 
@@ -496,6 +601,31 @@ def _decode_image(image: ImageInput, *, image_index: int) -> np.ndarray[Any, Any
     return np.ascontiguousarray(decoded)
 
 
+def resize_image_long_edge(
+    image: ImageInput,
+    size: int,
+    *,
+    image_index: int = 0,
+) -> np.ndarray[Any, Any]:
+    """Decode an image and downscale its longest edge with the operational interpolation."""
+
+    if size < 2:
+        raise ValueError("Long-edge size must be at least 2 pixels")
+    decoded = _decode_image(image, image_index=image_index)
+    height, width = decoded.shape[:2]
+    longest = max(height, width)
+    if longest <= size:
+        return decoded
+    scale = size / longest
+    try:
+        resized = cv2.resize(decoded, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    except cv2.error as exc:
+        raise OCRProcessingError(
+            f"Could not resize OCR validation image: {exc}", image_index=image_index
+        ) from exc
+    return np.ascontiguousarray(resized)
+
+
 class OCRDetector:
     """Detect ``AI assisted`` using bounded lower-right OCR attempts."""
 
@@ -524,6 +654,12 @@ class OCRDetector:
             raise ValueError("Invalid OCR similarity thresholds")
 
     def _build_fingerprint(self) -> str:
+        raw_provenance = getattr(self._runner, "provenance", {})
+        runner_provenance = (
+            {str(key): str(value) for key, value in raw_provenance.items()}
+            if isinstance(raw_provenance, Mapping)
+            else {}
+        )
         values = {
             "detector_version": DETECTOR_VERSION,
             "preprocessing_version": PREPROCESSING_VERSION,
@@ -535,8 +671,16 @@ class OCRDetector:
             "match_threshold": self.config.ocr_match_threshold,
             "borderline_threshold": self.config.ocr_borderline_threshold,
             "timeout_seconds": self.config.ocr_timeout_seconds,
+            "image_budget_seconds": self.config.ocr_image_budget_seconds,
             "tesseract_config": TESSERACT_CONFIG,
             "tesseract_version": self._runner.version,
+            "runner_class": (f"{type(self._runner).__module__}.{type(self._runner).__qualname__}"),
+            "runner_provenance": runner_provenance,
+            "opencv_version": cv2.__version__,
+            "numpy_version": np.__version__,
+            "pytesseract_version": pytesseract.__version__,
+            "python_version": platform.python_version(),
+            "unicode_data_version": unicodedata.unidata_version,
         }
         encoded = json.dumps(values, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
@@ -553,12 +697,20 @@ class OCRDetector:
         source_width: int,
         source_height: int,
         confirmation_attempt: bool,
+        detector_deadline: float,
     ) -> OCREvidence:
         started = time.monotonic()
+        remaining = detector_deadline - started
+        if remaining <= 0:
+            raise OCRTimeoutError(
+                f"OCR image exceeded the {self.config.ocr_image_budget_seconds:.3g}s aggregate budget",
+                image_index=image_index,
+            )
+        attempt_timeout = min(self.config.ocr_timeout_seconds, remaining)
         try:
             invocation = self._runner.recognize(
                 processed,
-                timeout_seconds=self.config.ocr_timeout_seconds,
+                timeout_seconds=attempt_timeout,
             )
         except OCRTimeoutError as exc:
             # Attach the gallery index even when the low-level adapter does not
@@ -569,7 +721,7 @@ class OCRDetector:
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             if "timeout" in str(exc).casefold():
                 raise OCRTimeoutError(
-                    f"Tesseract exceeded the {self.config.ocr_timeout_seconds:.3g}s hard timeout",
+                    f"Tesseract exceeded the {attempt_timeout:.3g}s bounded timeout",
                     image_index=image_index,
                 ) from exc
             raise OCRProcessingError(f"OCR runner failed: {exc}", image_index=image_index) from exc
@@ -609,6 +761,7 @@ class OCRDetector:
         """
 
         detector_started = time.monotonic()
+        detector_deadline = detector_started + self.config.ocr_image_budget_seconds
         decoded = _decode_image(image, image_index=image_index)
         source_height, source_width = decoded.shape[:2]
         attempts: list[OCREvidence] = []
@@ -633,6 +786,7 @@ class OCRDetector:
                         source_width=source_width,
                         source_height=source_height,
                         confirmation_attempt=False,
+                        detector_deadline=detector_deadline,
                     )
                     attempts.append(evidence)
                     if best is None or evidence.similarity_score > best.similarity_score:
@@ -640,8 +794,7 @@ class OCRDetector:
 
                     if not evidence.phrase_anchor_present:
                         continue
-                    normalized_target = normalize_ocr_text(TARGET_TEXT)
-                    if normalized_target in evidence.normalized_text:
+                    if evidence.similarity_score >= 100.0:
                         return self._positive_result(
                             evidence,
                             attempts,
@@ -658,15 +811,78 @@ class OCRDetector:
                     if evidence.similarity_score >= self.config.ocr_borderline_threshold:
                         borderlines.append(evidence)
 
+            # A complete moderate-resolution miss is not reliable evidence of
+            # absence.  When the caller has fetched a larger asset, inspect the
+            # *entire* configured ROI/variant matrix on those bytes.  Restricting
+            # the larger asset to an ROI selected by moderate OCR would recreate
+            # the false-negative we are trying to avoid: tiny text can produce no
+            # moderate anchor at all.
+            if high_resolution_image is not None:
+                high_source = _decode_image(high_resolution_image, image_index=image_index)
+                high_height, high_width = high_source.shape[:2]
+                high_borderline = False
+                for roi_index, configured_roi in enumerate(self.config.ocr_rois):
+                    roi = configured_roi
+                    high_crop, high_bounds = crop_by_ratio(high_source, roi)
+                    high_variants = make_preprocessing_variants(
+                        high_crop,
+                        upscale_factor=self._confirmation_upscale_factor,
+                    )
+                    for variant_name, processed in high_variants.items():
+                        confirmation = self._attempt(
+                            processed,
+                            roi=roi,
+                            roi_index=roi_index,
+                            pixel_bounds=high_bounds,
+                            variant_name=f"high_resolution_{variant_name}",
+                            image_index=image_index,
+                            source_width=high_width,
+                            source_height=high_height,
+                            confirmation_attempt=True,
+                            detector_deadline=detector_deadline,
+                        )
+                        attempts.append(confirmation)
+                        if best is None or confirmation.similarity_score > best.similarity_score:
+                            best = confirmation
+                        if not confirmation.phrase_anchor_present:
+                            continue
+                        if confirmation.similarity_score >= self.config.ocr_match_threshold:
+                            reason = (
+                                "borderline_confirmed_at_higher_resolution"
+                                if borderlines
+                                else "high_resolution_phrase_after_moderate_miss"
+                            )
+                            return self._positive_result(
+                                confirmation,
+                                attempts,
+                                detector_started,
+                                reason,
+                                borderline_rechecked=True,
+                            )
+                        high_borderline = high_borderline or (
+                            confirmation.similarity_score >= self.config.ocr_borderline_threshold
+                        )
+
+                return OCRDetectionResult(
+                    detected=False,
+                    confidence=best.similarity_score if best is not None else 0.0,
+                    decision_reason=(
+                        "high_resolution_borderline_not_confirmed"
+                        if high_borderline
+                        else "high_resolution_completed_without_phrase"
+                    ),
+                    best_evidence=best,
+                    attempts=tuple(attempts),
+                    fingerprint=self.fingerprint,
+                    elapsed_seconds=time.monotonic() - detector_started,
+                    borderline_rechecked=True,
+                )
+
             if borderlines:
                 # Confirm only the strongest candidate's ROI.  This keeps the
                 # retry bounded while requiring genuinely independent evidence.
                 candidate = max(borderlines, key=lambda item: item.similarity_score)
-                confirm_source = (
-                    _decode_image(high_resolution_image, image_index=image_index)
-                    if high_resolution_image is not None
-                    else decoded
-                )
+                confirm_source = decoded
                 confirm_height, confirm_width = confirm_source.shape[:2]
                 confirm_crop, confirm_bounds = crop_by_ratio(confirm_source, candidate.roi)
                 confirm_variants = make_preprocessing_variants(
@@ -684,6 +900,7 @@ class OCRDetector:
                         source_width=confirm_width,
                         source_height=confirm_height,
                         confirmation_attempt=True,
+                        detector_deadline=detector_deadline,
                     )
                     attempts.append(confirmation)
                     if best is None or confirmation.similarity_score > best.similarity_score:
@@ -815,5 +1032,6 @@ __all__ = [
     "discover_tesseract",
     "make_preprocessing_variants",
     "normalize_ocr_text",
+    "resize_image_long_edge",
     "similarity_score",
 ]
